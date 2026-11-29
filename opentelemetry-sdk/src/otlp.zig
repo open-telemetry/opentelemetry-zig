@@ -452,14 +452,7 @@ pub const ConfigOptions = struct {
         if (self.custom_signal_urls.get(signal)) |path| {
             return allocator.dupe(u8, path);
         }
-        // When custom URLs are not specified, use the default logic to build the URL.
-        var url = std.ArrayList(u8).empty;
-        try url.appendSlice(allocator, @tagName(self.scheme));
-        try url.appendSlice(allocator, "://");
-        try url.appendSlice(allocator, self.endpoint);
-        try url.appendSlice(allocator, signal.defaulttHttpPath());
-
-        return url.toOwnedSlice(allocator);
+        return allocator.print("{t}://{s}{s}", .{ self.scheme, self.endpoint, signal.defaulttHttpPath() });
     }
 
     const GrpcEndpoint = struct {

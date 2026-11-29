@@ -437,11 +437,10 @@ pub const ConfigOptions = struct {
         self.endpoint_owned = true;
     }
 
-    fn entryFromEnvMap(environ: *const EnvMap, varSuffix: []const u8) ?[]const u8 {
-        // TODO: Find max length in spec, create a const with it
-        var buffer: [128]u8 = undefined;
-        const name = std.mem.print(&buffer, "{s}{s}", .{ env_var_prefix, varSuffix }) catch unreachable;
-        return environ.get(name);
+    /// Looks up `env_var_prefix ++ varSuffix`. The suffix is comptime so the full name is built at
+    /// compile time, which needs no buffer and so no assumption about the longest variable name.
+    fn entryFromEnvMap(environ: *const EnvMap, comptime varSuffix: []const u8) ?[]const u8 {
+        return environ.get(env_var_prefix ++ varSuffix);
     }
 
     // Builds the full HTTP URL for each signal.

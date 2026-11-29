@@ -328,26 +328,28 @@ pub fn Counter(comptime T: type) type {
 
         /// Add the given delta to the counter, using the provided attributes.
         pub fn add(self: *Self, delta: T, attributes: anytype) !void {
-            self.lock.lockUncancelable(self.io);
-            defer self.lock.unlock(self.io);
-
-            if (self.pre_sum) {
-                var dp = try DataPoint(T).new(self.allocator, delta, attributes);
-                defer dp.deinit(self.allocator);
-                try self.recordSumPoint(&dp, true);
-            } else {
-                var dp = try DataPoint(T).new(self.allocator, delta, attributes);
-                errdefer dp.deinit(self.allocator);
-                try dp.captureExemplar(self.allocator, self.io, self.exemplar_filter);
-                try self.data_points.append(self.allocator, dp);
+            const ArgsType = @TypeOf(attributes);
+            const args_type_info = @typeInfo(ArgsType);
+            if (args_type_info != .@"struct") {
+                @compileError("expected a tuple argument, found " ++ @typeName(ArgsType));
             }
+            const count = args_type_info.@"struct".field_names.len / 2;
+            var stack_buf: [count]Attribute = undefined;
+            return self.addWithSlice(delta, Attributes.fromBuffer(&stack_buf, attributes));
         }
 
         /// Add the given delta to the counter with a pre-built attribute slice.
         /// This is primarily used for C interop where attributes are passed as a slice.
-        pub fn addWithSlice(self: *Self, delta: T, attributes: ?[]Attribute) !void {
+        ///
+        /// The attribute slice is only borrowed for the call: the counter copies it when it keeps
+        /// it, which is for a series seen for the first time, and not at all when the series
+        /// already exists. The keys and string values it points to are not copied, so they must
+        /// outlive the counter.
+        pub fn addWithSlice(self: *Self, delta: T, attributes: ?[]const Attribute) !void {
             self.lock.lockUncancelable(self.io);
             defer self.lock.unlock(self.io);
+
+            if (self.pre_sum) return self.storage.record(T, delta, attributes, self.exemplar_filter);
 
             var dp = DataPoint(T){
                 .value = delta,
@@ -356,14 +358,9 @@ pub fn Counter(comptime T: type) type {
                 else
                     null,
             };
-            if (self.pre_sum) {
-                defer dp.deinit(self.allocator);
-                try self.recordSumPoint(&dp, true);
-            } else {
-                errdefer dp.deinit(self.allocator);
-                try dp.captureExemplar(self.allocator, self.io, self.exemplar_filter);
-                try self.data_points.append(self.allocator, dp);
-            }
+            errdefer dp.deinit(self.allocator);
+            try dp.captureExemplar(self.allocator, self.io, self.exemplar_filter);
+            try self.data_points.append(self.allocator, dp);
         }
 
         fn measurementsData(self: *Self, allocator: std.mem.Allocator) !MeasurementsData {
@@ -1653,6 +1650,255 @@ fn testCounterAllocationFailures(allocator: std.mem.Allocator) !void {
 
 test "counter in-place aggregation handles allocation failures without leaks or double-frees" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, testCounterAllocationFailures, .{});
+}
+
+/// What an allocator was asked for, to tell whether anything was allocated between two points.
+/// A resize or a remap in place does not count as an allocation of the failing allocator, so the
+/// bytes it accounts for are compared too.
+const AllocatorUse = struct {
+    allocations: usize,
+    resizes: usize,
+    bytes: usize,
+
+    fn of(failing: *const std.testing.FailingAllocator) AllocatorUse {
+        return .{ .allocations = failing.alloc_index, .resizes = failing.resize_index, .bytes = failing.allocated_bytes };
+    }
+};
+
+test "counter adds to an existing series without allocating" {
+    var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
+    var c: Counter(u64) = .init(failing.allocator(), std.testing.io);
+    defer c.deinit();
+    c.exemplar_filter = .always_off;
+
+    const route: []const u8 = "/users";
+    try c.add(1, .{ "route", route, "status", @as(i64, 200) });
+    // Creating the series allocates, which is what the rest of the test is measured against.
+    const created = AllocatorUse.of(&failing);
+    try std.testing.expect(created.allocations > 0);
+
+    for (0..100) |_| try c.add(1, .{ "route", route, "status", @as(i64, 200) });
+    const attrs = [_]Attribute{
+        .{ .key = "route", .value = .{ .string = route } },
+        .{ .key = "status", .value = .{ .int = 200 } },
+    };
+    try c.addWithSlice(1, &attrs);
+    try std.testing.expectEqualDeep(created, AllocatorUse.of(&failing));
+
+    var data = try c.measurementsData(std.testing.allocator);
+    defer data.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), data.int.len);
+    try std.testing.expectEqual(@as(i64, 102), data.int[0].value);
+}
+
+test "counter copies the attribute slice of a new series" {
+    var c = Counter(u64).init(std.testing.allocator, std.testing.io);
+    defer c.deinit();
+
+    var attrs = [_]Attribute{.{ .key = "route", .value = .{ .string = "/users" } }};
+    try c.addWithSlice(1, &attrs);
+    // The caller is free to reuse what it lent.
+    attrs[0] = .{ .key = "other", .value = .{ .int = 0 } };
+    try c.add(1, .{ "route", @as([]const u8, "/users") });
+
+    var data = try c.measurementsData(std.testing.allocator);
+    defer data.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), data.int.len);
+    try std.testing.expectEqual(@as(i64, 2), data.int[0].value);
+    try std.testing.expectEqualStrings("route", data.int[0].attributes.?[0].key);
+}
+
+test "counter without pre-aggregation copies the borrowed attribute slice" {
+    var c = Counter(u64).init(std.testing.allocator, std.testing.io);
+    defer c.deinit();
+    c.setPreSum(false);
+
+    var attrs = [_]Attribute{.{ .key = "route", .value = .{ .string = "/users" } }};
+    try c.addWithSlice(1, &attrs);
+    attrs[0] = .{ .key = "other", .value = .{ .int = 0 } };
+
+    var data = try c.measurementsData(std.testing.allocator);
+    defer data.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), data.int.len);
+    try std.testing.expectEqualStrings("route", data.int[0].attributes.?[0].key);
+}
+
+test "counter records into the overflow series without allocating" {
+    var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
+    var c: Counter(u64) = .init(failing.allocator(), std.testing.io);
+    defer c.deinit();
+    c.exemplar_filter = .always_off;
+    // Two regular series, and the last slot is the overflow series.
+    c.storage.cardinality_limit = 3;
+
+    for (1..4) |id| try c.add(1, .{ "id", @as(i64, @intCast(id)) });
+    const created = AllocatorUse.of(&failing);
+
+    for (4..20) |id| try c.add(1, .{ "id", @as(i64, @intCast(id)) });
+    try std.testing.expectEqualDeep(created, AllocatorUse.of(&failing));
+
+    var data = try c.measurementsData(std.testing.allocator);
+    defer data.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 3), data.int.len);
+    var overflow: ?i64 = null;
+    var regular: i64 = 0;
+    for (data.int) |point| {
+        if (std.mem.eql(u8, point.attributes.?[0].key, "otel.metric.overflow")) {
+            overflow = point.value;
+        } else {
+            // The two series kept are the first two, and nothing else landed in them.
+            try std.testing.expectEqual(@as(i64, 1), point.value);
+            regular += point.attributes.?[0].value.int;
+        }
+    }
+    // Measurements 3 to 19 did not fit in a series of their own.
+    try std.testing.expectEqual(@as(?i64, 17), overflow);
+    try std.testing.expectEqual(@as(i64, 1 + 2), regular);
+}
+
+test "counter replaces the exemplar of an existing series" {
+    var c = Counter(u64).init(std.testing.allocator, std.testing.io);
+    defer c.deinit();
+    c.exemplar_filter = .always_on;
+
+    var route = [_]u8{ 'f', 'i', 'r', 's', 't' };
+    var attrs = [_]Attribute{.{ .key = "route", .value = .{ .string = &route } }};
+    try c.addWithSlice(1, &attrs);
+    try c.addWithSlice(2, &attrs);
+    @memcpy(&route, "later");
+
+    var data = try c.measurementsData(std.testing.allocator);
+    defer data.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), data.int.len);
+    try std.testing.expectEqual(@as(i64, 3), data.int[0].value);
+    // The series keeps the first sight of its attributes, and the exemplar the latest value.
+    try std.testing.expectEqualStrings("first", data.int[0].attributes.?[0].value.string);
+    try std.testing.expectEqual(@as(i64, 2), data.int[0].exemplar_candidate.?.value.int);
+    // The exemplar copied what it was lent, too.
+    try std.testing.expectEqualStrings("first", data.int[0].exemplar_candidate.?.filtered_attributes[0].value.string);
+}
+
+fn testCounterExemplarAllocationFailures(allocator: std.mem.Allocator) !void {
+    var c = Counter(u32).init(allocator, std.testing.io);
+    defer c.deinit();
+    c.exemplar_filter = .always_on;
+    c.storage.cardinality_limit = 2;
+
+    try c.add(10, .{ "status", @as([]const u8, "200") });
+    try c.add(5, .{ "status", @as([]const u8, "200") });
+    try c.add(20, .{ "status", @as([]const u8, "404") });
+    try c.add(30, .{ "status", @as([]const u8, "500") });
+
+    var data = try c.measurementsData(allocator);
+    defer data.deinit(allocator);
+}
+
+test "counter in-place aggregation with exemplars handles allocation failures without leaks" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, testCounterExemplarAllocationFailures, .{});
+}
+
+fn testRawCounterExemplarAllocationFailures(allocator: std.mem.Allocator) !void {
+    var c: Counter(u32) = .init(allocator, std.testing.io);
+    defer c.deinit();
+    c.setPreSum(false);
+    c.exemplar_filter = .always_on;
+
+    try c.add(1, .{ "status", @as([]const u8, "200") });
+    try c.add(2, .{ "status", @as([]const u8, "200") });
+
+    var data = try c.measurementsData(allocator);
+    defer data.deinit(allocator);
+}
+
+test "counter raw points with exemplars handle allocation failures without leaks" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, testRawCounterExemplarAllocationFailures, .{});
+}
+
+test "counter leaves its series untouched when an add cannot allocate" {
+    var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
+    var c: Counter(u64) = .init(failing.allocator(), std.testing.io);
+    defer c.deinit();
+    c.exemplar_filter = .always_on;
+
+    try c.add(1, .{ "route", @as([]const u8, "/users") });
+    // The exemplar of the second add, and the series of the third, cannot be allocated.
+    failing.fail_index = failing.alloc_index;
+    try std.testing.expectError(error.OutOfMemory, c.add(5, .{ "route", @as([]const u8, "/users") }));
+    try std.testing.expectError(error.OutOfMemory, c.add(5, .{ "route", @as([]const u8, "/other") }));
+    failing.fail_index = std.math.maxInt(usize);
+
+    try std.testing.expectEqual(@as(usize, 1), c.storage.aggregated_points.count());
+    try std.testing.expectEqual(@as(i64, 1), c.storage.aggregated_points.values()[0].value);
+    try c.add(2, .{ "route", @as([]const u8, "/users") });
+    try std.testing.expectEqual(@as(i64, 3), c.storage.aggregated_points.values()[0].value);
+}
+
+test "counter finds a series whatever the order of its attributes, and with none" {
+    var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
+    var c: Counter(u64) = .init(failing.allocator(), std.testing.io);
+    defer c.deinit();
+    c.exemplar_filter = .always_off;
+
+    try c.add(1, .{ "a", @as(i64, 1), "b", @as(i64, 2) });
+    try c.add(1, .{});
+    const created = AllocatorUse.of(&failing);
+
+    try c.add(1, .{ "b", @as(i64, 2), "a", @as(i64, 1) });
+    try c.add(1, .{});
+    try c.addWithSlice(1, &[_]Attribute{});
+    try c.addWithSlice(1, null);
+    try std.testing.expectEqualDeep(created, AllocatorUse.of(&failing));
+
+    var data = try c.measurementsData(std.testing.allocator);
+    defer data.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 2), data.int.len);
+    for (data.int) |point| {
+        const expected: i64 = if (point.attributes == null) 4 else 2;
+        try std.testing.expectEqual(expected, point.value);
+    }
+}
+
+test "counter of signed values aggregates negative deltas in place" {
+    var c: Counter(i64) = .init(std.testing.allocator, std.testing.io);
+    defer c.deinit();
+
+    try c.add(5, .{ "queue", @as([]const u8, "a") });
+    try c.add(-8, .{ "queue", @as([]const u8, "a") });
+    try c.add(-2, .{ "queue", @as([]const u8, "b") });
+
+    var data = try c.measurementsData(std.testing.allocator);
+    defer data.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 2), data.int.len);
+    for (data.int) |point| {
+        const expected: i64 = if (std.mem.eql(u8, point.attributes.?[0].value.string, "a")) -3 else -2;
+        try std.testing.expectEqual(expected, point.value);
+    }
+}
+
+test "counter adds to a series drained from raw points without allocating" {
+    var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
+    var c: Counter(u64) = .init(failing.allocator(), std.testing.io);
+    defer c.deinit();
+    c.exemplar_filter = .always_off;
+
+    c.setPreSum(false);
+    try c.add(1, .{ "key", @as([]const u8, "value") });
+    c.setPreSum(true);
+    const drained = AllocatorUse.of(&failing);
+
+    try c.add(2, .{ "key", @as([]const u8, "value") });
+    try std.testing.expectEqualDeep(drained, AllocatorUse.of(&failing));
+    try std.testing.expectEqual(@as(usize, 1), c.storage.aggregated_points.count());
+    try std.testing.expectEqual(@as(i64, 3), c.storage.aggregated_points.values()[0].value);
+}
+
+test "counter without a cardinality limit never overflows" {
+    var c: Counter(u64) = .init(std.testing.allocator, std.testing.io);
+    defer c.deinit();
+    c.storage.cardinality_limit = 0;
+
+    for (0..50) |id| try c.add(1, .{ "id", @as(i64, @intCast(id)) });
+    try std.testing.expectEqual(@as(usize, 50), c.storage.aggregated_points.count());
 }
 
 fn testSwitchBackToSumAllocationFailures(allocator: std.mem.Allocator) !void {

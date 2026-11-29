@@ -341,10 +341,9 @@ pub fn Counter(comptime T: type) type {
         /// Add the given delta to the counter with a pre-built attribute slice.
         /// This is primarily used for C interop where attributes are passed as a slice.
         ///
-        /// The attribute slice is only borrowed for the call: the counter copies it when it keeps
-        /// it, which is for a series seen for the first time, and not at all when the series
-        /// already exists. The keys and string values it points to are not copied, so they must
-        /// outlive the counter.
+        /// The attributes are only borrowed for the call: the counter copies what it keeps, keys
+        /// and string values included, and nothing at all when the series already exists. The
+        /// caller may reuse or free them as soon as this returns.
         pub fn addWithSlice(self: *Self, delta: T, attributes: ?[]const Attribute) !void {
             self.lock.lockUncancelable(self.io);
             defer self.lock.unlock(self.io);
@@ -354,9 +353,10 @@ pub fn Counter(comptime T: type) type {
             var dp = DataPoint(T){
                 .value = delta,
                 .attributes = if (attributes) |attrs|
-                    try self.allocator.dupe(Attribute, attrs)
+                    try exemplar.Exemplar.copyAttributes(self.allocator, attrs)
                 else
                     null,
+                .attributes_owned = attributes != null,
             };
             errdefer dp.deinit(self.allocator);
             try dp.captureExemplar(self.allocator, self.io, self.exemplar_filter);
@@ -1723,6 +1723,46 @@ test "counter without pre-aggregation copies the borrowed attribute slice" {
     try std.testing.expectEqualStrings("route", data.int[0].attributes.?[0].key);
 }
 
+test "counter keeps its series when the caller reuses the key and string buffers" {
+    for ([_]bool{ true, false }) |pre_sum| {
+        var c: Counter(u64) = .init(std.testing.allocator, std.testing.io);
+        defer c.deinit();
+        c.exemplar_filter = .always_off;
+        c.setPreSum(pre_sum);
+
+        var key = [_]u8{ 'k', 'e', 'y' };
+        var value = [_]u8{ 'a', 'b' };
+        const attrs = [_]Attribute{.{ .key = &key, .value = .{ .string = &value } }};
+        try c.addWithSlice(1, &attrs);
+        @memcpy(&key, "zzz");
+        @memcpy(&value, "zz");
+
+        var data = try c.measurementsData(std.testing.allocator);
+        defer data.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(usize, 1), data.int.len);
+        try std.testing.expectEqualStrings("key", data.int[0].attributes.?[0].key);
+        try std.testing.expectEqualStrings("ab", data.int[0].attributes.?[0].value.string);
+    }
+}
+
+test "counter keeps the series of raw points drained after the caller reused its buffers" {
+    var c: Counter(u64) = .init(std.testing.allocator, std.testing.io);
+    defer c.deinit();
+    c.exemplar_filter = .always_off;
+
+    c.setPreSum(false);
+    var value = [_]u8{ 'a', 'b' };
+    try c.addWithSlice(1, &[_]Attribute{.{ .key = "k", .value = .{ .string = &value } }});
+    @memcpy(&value, "zz");
+    c.setPreSum(true);
+
+    // The drained series is found by what was recorded, not by what the buffer holds now.
+    try c.addWithSlice(1, &[_]Attribute{.{ .key = "k", .value = .{ .string = "ab" } }});
+    try std.testing.expectEqual(@as(usize, 1), c.storage.aggregated_points.count());
+    try std.testing.expectEqual(@as(i64, 2), c.storage.aggregated_points.values()[0].value);
+    try std.testing.expectEqualStrings("ab", c.storage.aggregated_points.values()[0].attributes.?[0].value.string);
+}
+
 test "counter records into the overflow series without allocating" {
     var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
     var c: Counter(u64) = .init(failing.allocator(), std.testing.io);
@@ -1856,6 +1896,45 @@ test "counter finds a series whatever the order of its attributes, and with none
         const expected: i64 = if (point.attributes == null) 4 else 2;
         try std.testing.expectEqual(expected, point.value);
     }
+}
+
+test "counter keeps the attributes of a series in the order they were given" {
+    var c: Counter(u64) = .init(std.testing.allocator, std.testing.io);
+    defer c.deinit();
+
+    try c.add(1, .{ "a", @as(i64, 1), "b", @as(i64, 2), "c", @as(i64, 3) });
+    // The same series, whatever the order of the attributes.
+    try c.add(1, .{ "c", @as(i64, 3), "b", @as(i64, 2), "a", @as(i64, 1) });
+
+    var data = try c.measurementsData(std.testing.allocator);
+    defer data.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), data.int.len);
+    try std.testing.expectEqual(@as(i64, 2), data.int[0].value);
+    const attrs = data.int[0].attributes.?;
+    try std.testing.expectEqual(@as(usize, 3), attrs.len);
+    try std.testing.expectEqualStrings("a", attrs[0].key);
+    try std.testing.expectEqualStrings("b", attrs[1].key);
+    try std.testing.expectEqualStrings("c", attrs[2].key);
+}
+
+test "counter does not lose concurrent additions to the same series" {
+    // Threads share the counter, so its allocator has to be one that is safe to share.
+    var c: Counter(u64) = .init(std.heap.smp_allocator, std.testing.io);
+    defer c.deinit();
+
+    const threads = 4;
+    const per_thread = 5_000;
+    const Worker = struct {
+        fn run(counter: *Counter(u64)) void {
+            for (0..per_thread) |_| counter.add(1, .{ "route", @as([]const u8, "/users") }) catch @panic("add failed");
+        }
+    };
+    var handles: [threads]std.Thread = undefined;
+    for (&handles) |*handle| handle.* = try std.Thread.spawn(.{}, Worker.run, .{&c});
+    for (handles) |handle| handle.join();
+
+    try std.testing.expectEqual(@as(usize, 1), c.storage.aggregated_points.count());
+    try std.testing.expectEqual(@as(i64, threads * per_thread), c.storage.aggregated_points.values()[0].value);
 }
 
 test "counter of signed values aggregates negative deltas in place" {

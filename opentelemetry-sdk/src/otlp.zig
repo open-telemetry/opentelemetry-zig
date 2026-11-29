@@ -1195,7 +1195,7 @@ fn parseHeaders(allocator: std.mem.Allocator, key_values: []const u8) ![]std.htt
         idx += 1;
     }
     const ret = try allocator.alloc(std.http.Header, idx);
-    std.mem.copyForwards(std.http.Header, ret, headers[0..idx]);
+    @memmove(ret, headers[0..idx]);
     return ret;
 }
 

@@ -42,12 +42,12 @@ pub const AttributeValue = union(enum) {
             .string => return allocator.dupe(u8, self.string),
             .int => {
                 var buf: [64]u8 = undefined;
-                const result = std.fmt.bufPrint(&buf, "{d}", .{self.int}) catch unreachable;
+                const result = std.mem.print(&buf, "{d}", .{self.int}) catch unreachable;
                 return allocator.dupe(u8, result[0..result.len]);
             },
             .double => {
                 var buf: [64]u8 = undefined;
-                const result = std.fmt.bufPrint(&buf, "{d}", .{self.double}) catch unreachable;
+                const result = std.mem.print(&buf, "{d}", .{self.double}) catch unreachable;
                 return allocator.dupe(u8, result[0..result.len]);
             },
             .baggage => return allocator.dupe(u8, "<baggage>"),
@@ -63,14 +63,14 @@ pub const AttributeValue = union(enum) {
                 const S = struct {
                     threadlocal var buf: [64]u8 = undefined;
                 };
-                const result = std.fmt.bufPrint(&S.buf, "{d}", .{self.int}) catch unreachable;
+                const result = std.mem.print(&S.buf, "{d}", .{self.int}) catch unreachable;
                 return S.buf[0..result.len];
             },
             .double => {
                 const S = struct {
                     threadlocal var buf: [64]u8 = undefined;
                 };
-                const result = std.fmt.bufPrint(&S.buf, "{d}", .{self.double}) catch unreachable;
+                const result = std.mem.print(&S.buf, "{d}", .{self.double}) catch unreachable;
                 return S.buf[0..result.len];
             },
             .baggage => return "<baggage>",
@@ -100,7 +100,7 @@ pub const Attribute = struct {
         const value = try self.value.toString(allocator);
         defer allocator.free(value);
 
-        const ret = try std.fmt.bufPrint(&buf, "{s}={s}", .{ self.key, value });
+        const ret = try std.mem.print(&buf, "{s}={s}", .{ self.key, value });
         return allocator.dupe(u8, ret[0..ret.len]);
     }
 

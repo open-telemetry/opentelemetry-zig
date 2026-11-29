@@ -438,14 +438,10 @@ pub const ConfigOptions = struct {
     }
 
     fn entryFromEnvMap(environ: *const EnvMap, varSuffix: []const u8) ?[]const u8 {
-        var env_var_name: [128]u8 = @splat(0);
-        for (env_var_prefix, 0..) |c, i| {
-            env_var_name[i] = c;
-        }
-        for (varSuffix, 0..) |c, i| {
-            env_var_name[env_var_prefix.len + i] = c;
-        }
-        return environ.get(env_var_name[0 .. env_var_prefix.len + varSuffix.len]);
+        // TODO: Find max length in spec, create a const with it
+        var buffer: [128]u8 = undefined;
+        const name = std.mem.print(&buffer, "{s}{s}", .{ env_var_prefix, varSuffix }) catch unreachable;
+        return environ.get(name);
     }
 
     // Builds the full HTTP URL for each signal.

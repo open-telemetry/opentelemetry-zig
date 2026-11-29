@@ -31,19 +31,12 @@ pub fn main(init: std.process.Init) !void {
     var simple_processor = sdk.logs.SimpleLogRecordProcessor.init(io, exporter);
     const processor = simple_processor.asLogRecordProcessor();
 
-    // Create resource attributes to identify this service
-    const service_name: []const u8 = "otlp-logs-example";
-    const service_version: []const u8 = "1.0.0";
-    const deployment_env: []const u8 = "development";
-    const resource_attrs = try sdk.attributes.Attributes.from(allocator, .{
-        semconv.attribute.service_name.name,                service_name,
-        semconv.attribute.service_version.name,             service_version,
-        semconv.attribute.deployment_environment_name.name, deployment_env,
-    });
-    defer if (resource_attrs) |attrs| allocator.free(attrs);
-
-    // Create a logger provider with resource
-    var provider = try sdk.logs.LoggerProvider.init(allocator, io, resource_attrs);
+    // Create a logger provider with resource attributes to identify this service
+    var provider = try sdk.logs.LoggerProvider.init(allocator, io, &sdk.attributes.fromPairs(.{
+        .{ semconv.attribute.service_name, "otlp-logs-example" },
+        .{ semconv.attribute.service_version, "1.0.0" },
+        .{ semconv.attribute.deployment_environment_name, "development" },
+    }));
     defer provider.deinit();
 
     // Add the processor

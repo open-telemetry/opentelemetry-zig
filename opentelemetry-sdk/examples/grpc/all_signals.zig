@@ -79,17 +79,15 @@ pub fn main(init: std.process.Init) !void {
 
     // ── Logs ─────────────────────────────────────────────────────────────────
 
-    const resource_attrs = try sdk.Attributes.from(allocator, .{
-        semconv.attribute.host_name.name, @as([]const u8, "my-computer"),
-    });
-    defer if (resource_attrs) |attrs| allocator.free(attrs);
     var logs_exporter = try sdk.logs.OTLPExporter.init(allocator, io, config);
     defer logs_exporter.deinit();
     var log_processor = sdk.logs.SimpleLogRecordProcessor.init(
         io,
         logs_exporter.asLogRecordExporter(),
     );
-    var logger_provider = try sdk.logs.LoggerProvider.init(allocator, io, resource_attrs);
+    var logger_provider = try sdk.logs.LoggerProvider.init(allocator, io, &sdk.attributes.fromPairs(.{
+        .{ semconv.attribute.host_name, "my-computer" },
+    }));
     defer logger_provider.deinit();
     try logger_provider.addLogRecordProcessor(log_processor.asLogRecordProcessor());
     const logger = try logger_provider.getLogger(sdk.scope.InstrumentationScope{

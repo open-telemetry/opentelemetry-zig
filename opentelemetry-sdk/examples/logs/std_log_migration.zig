@@ -37,15 +37,10 @@ pub fn main(init: std.process.Init) !void {
     const processor = batch_processor.asLogRecordProcessor();
 
     // Create a logger provider with resource attributes
-    const service_name: []const u8 = "migration-example";
-    const service_version: []const u8 = "1.0.0";
-    const resource = try sdk.attributes.Attributes.from(allocator, .{
-        semconv.attribute.service_name.name,    service_name,
-        semconv.attribute.service_version.name, service_version,
-    });
-    defer if (resource) |r| allocator.free(r);
-
-    var provider = try sdk.logs.LoggerProvider.init(allocator, io, resource);
+    var provider = try sdk.logs.LoggerProvider.init(allocator, io, &sdk.attributes.fromPairs(.{
+        .{ semconv.attribute.service_name, "migration-example" },
+        .{ semconv.attribute.service_version, "1.0.0" },
+    }));
     defer provider.deinit();
 
     // Add the processor

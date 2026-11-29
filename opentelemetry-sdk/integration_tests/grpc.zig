@@ -230,12 +230,9 @@ fn testLogsOverGrpc(
     const processor = simple_processor.asLogRecordProcessor();
 
     const service_name: []const u8 = "integration-test-grpc";
-    const resource_attrs = try sdk.Attributes.from(allocator, .{
-        "service.name", service_name,
-    });
-    defer if (resource_attrs) |attrs| allocator.free(attrs);
-
-    var provider = try logs_sdk.LoggerProvider.init(allocator, io, resource_attrs);
+    var provider = try logs_sdk.LoggerProvider.init(allocator, io, &sdk.attributes.fromPairs(.{
+        .{ "service.name", service_name },
+    }));
     defer provider.deinit();
 
     try provider.addLogRecordProcessor(processor);

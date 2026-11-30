@@ -827,3 +827,538 @@ pub const Pipeline = struct {
         return try results.toOwnedSlice(collect_allocator);
     }
 };
+
+const MetricExporter = @import("exporter.zig").MetricExporter;
+
+fn histogramForCounter(_: Kind) view.Aggregation {
+    return .{ .ExplicitBucketHistogram = .{ .buckets = &.{ 10.0, 50.0 } } };
+}
+
+test "pipeline: two readers with different aggregations collect independently" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const mp = try MeterProvider.init(allocator, io, null);
+    defer mp.deinit();
+
+    const me_sum = try MetricExporter.InMemory(allocator, io, view.TemporalityDelta, null);
+    defer me_sum.in_memory.deinit();
+    const reader_sum = try MetricReader.init(allocator, io, me_sum.exporter);
+    defer reader_sum.deinit();
+    try mp.addReader(reader_sum);
+
+    const me_hist = try MetricExporter.InMemory(allocator, io, view.TemporalityDelta, histogramForCounter);
+    defer me_hist.in_memory.deinit();
+    const reader_hist = try MetricReader.init(allocator, io, me_hist.exporter);
+    defer reader_hist.deinit();
+    try mp.addReader(reader_hist);
+
+    const meter = try mp.getMeter(.{ .name = "multi-agg" });
+    const counter = try meter.createCounter(u64, .{ .name = "requests" });
+
+    try counter.add(5, .{ "route", @as([]const u8, "/a") });
+    try counter.add(25, .{ "route", @as([]const u8, "/a") });
+
+    try reader_sum.collect();
+    const sum_data = try me_sum.in_memory.fetch(allocator);
+    defer {
+        for (sum_data) |*m| m.deinit(allocator);
+        allocator.free(sum_data);
+    }
+    try std.testing.expectEqual(@as(usize, 1), sum_data.len);
+    try std.testing.expectEqual(@as(i64, 30), sum_data[0].data.int[0].value);
+
+    // Collecting on reader_sum must not drain reader_hist.
+    try reader_hist.collect();
+    const hist_data = try me_hist.in_memory.fetch(allocator);
+    defer {
+        for (hist_data) |*m| m.deinit(allocator);
+        allocator.free(hist_data);
+    }
+    try std.testing.expectEqual(@as(usize, 1), hist_data.len);
+    const dp = hist_data[0].data.histogram[0].value;
+    try std.testing.expectEqual(@as(u64, 2), dp.count);
+    try std.testing.expectEqual(@as(f64, 30.0), dp.sum.?);
+    try std.testing.expectEqualSlices(u64, &.{ 1, 1, 0 }, dp.bucket_counts);
+}
+
+test "pipeline: two delta readers collecting at different intervals stay independent" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const mp = try MeterProvider.init(allocator, io, null);
+    defer mp.deinit();
+
+    const me_fast = try MetricExporter.InMemory(allocator, io, view.TemporalityDelta, null);
+    defer me_fast.in_memory.deinit();
+    const reader_fast = try MetricReader.init(allocator, io, me_fast.exporter);
+    defer reader_fast.deinit();
+    try mp.addReader(reader_fast);
+
+    const me_slow = try MetricExporter.InMemory(allocator, io, view.TemporalityDelta, null);
+    defer me_slow.in_memory.deinit();
+    const reader_slow = try MetricReader.init(allocator, io, me_slow.exporter);
+    defer reader_slow.deinit();
+    try mp.addReader(reader_slow);
+
+    const meter = try mp.getMeter(.{ .name = "delta-intervals" });
+    const counter = try meter.createCounter(u64, .{ .name = "events" });
+
+    try counter.add(10, .{});
+    try reader_fast.collect();
+    {
+        const d = try me_fast.in_memory.fetch(allocator);
+        defer {
+            for (d) |*m| m.deinit(allocator);
+            allocator.free(d);
+        }
+        try std.testing.expectEqual(@as(i64, 10), d[0].data.int[0].value);
+    }
+
+    try counter.add(5, .{});
+    try reader_fast.collect();
+    {
+        const d = try me_fast.in_memory.fetch(allocator);
+        defer {
+            for (d) |*m| m.deinit(allocator);
+            allocator.free(d);
+        }
+        try std.testing.expectEqual(@as(i64, 5), d[0].data.int[0].value);
+    }
+
+    // Slow reader has not collected yet, so it sees the full 10 + 5 = 15 window.
+    try reader_slow.collect();
+    {
+        const d = try me_slow.in_memory.fetch(allocator);
+        defer {
+            for (d) |*m| m.deinit(allocator);
+            allocator.free(d);
+        }
+        try std.testing.expectEqual(@as(i64, 15), d[0].data.int[0].value);
+    }
+
+    try counter.add(3, .{});
+    try reader_fast.collect();
+    try reader_slow.collect();
+    {
+        const d_fast = try me_fast.in_memory.fetch(allocator);
+        defer {
+            for (d_fast) |*m| m.deinit(allocator);
+            allocator.free(d_fast);
+        }
+        const d_slow = try me_slow.in_memory.fetch(allocator);
+        defer {
+            for (d_slow) |*m| m.deinit(allocator);
+            allocator.free(d_slow);
+        }
+        try std.testing.expectEqual(@as(i64, 3), d_fast[0].data.int[0].value);
+        try std.testing.expectEqual(@as(i64, 3), d_slow[0].data.int[0].value);
+    }
+}
+
+test "pipeline: detachReader while another thread records" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const mp = try MeterProvider.init(allocator, io, null);
+    defer mp.deinit();
+
+    const me1 = try MetricExporter.InMemory(allocator, io, view.TemporalityDelta, null);
+    defer me1.in_memory.deinit();
+    const reader1 = try MetricReader.init(allocator, io, me1.exporter);
+    defer reader1.deinit();
+    try mp.addReader(reader1);
+
+    const me2 = try MetricExporter.InMemory(allocator, io, view.TemporalityDelta, null);
+    defer me2.in_memory.deinit();
+    const reader2 = try MetricReader.init(allocator, io, me2.exporter);
+    defer reader2.deinit();
+    try mp.addReader(reader2);
+
+    const meter = try mp.getMeter(.{ .name = "concurrent-detach" });
+    const counter = try meter.createCounter(u64, .{ .name = "ops" });
+
+    var stop = std.atomic.Value(bool).init(false);
+    const Worker = struct {
+        fn run(c: *instrument.Counter(u64), stop_flag: *std.atomic.Value(bool)) void {
+            while (!stop_flag.load(.acquire)) {
+                c.add(1, .{ "worker", @as(i64, 1) }) catch {};
+            }
+        }
+    };
+
+    const thread = try std.Thread.spawn(.{}, Worker.run, .{ counter, &stop });
+    defer {
+        stop.store(true, .release);
+        thread.join();
+    }
+
+    std.Io.sleep(io, .fromMilliseconds(5), .awake) catch {};
+    mp.detachReader(reader2);
+    std.Io.sleep(io, .fromMilliseconds(5), .awake) catch {};
+    try reader1.collect();
+    stop.store(true, .release);
+
+    const d1 = try me1.in_memory.fetch(allocator);
+    defer {
+        for (d1) |*m| m.deinit(allocator);
+        allocator.free(d1);
+    }
+    try std.testing.expectEqual(@as(usize, 1), d1.len);
+    try std.testing.expect(d1[0].data.int[0].value > 0);
+}
+
+test "pipeline: 1M measurements with two disagreeing readers keep memory flat" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tracked = std.testing.FailingAllocator.init(allocator, .{ .fail_index = std.math.maxInt(usize) });
+    const tracked_alloc = tracked.allocator();
+
+    const mp = try MeterProvider.init(tracked_alloc, io, null);
+    defer mp.deinit();
+
+    const me_sum = try MetricExporter.InMemory(tracked_alloc, io, view.TemporalityDelta, null);
+    defer me_sum.in_memory.deinit();
+    const reader_sum = try MetricReader.init(tracked_alloc, io, me_sum.exporter);
+    defer reader_sum.deinit();
+    try mp.addReader(reader_sum);
+
+    const me_hist = try MetricExporter.InMemory(tracked_alloc, io, view.TemporalityDelta, histogramForCounter);
+    defer me_hist.in_memory.deinit();
+    const reader_hist = try MetricReader.init(tracked_alloc, io, me_hist.exporter);
+    defer reader_hist.deinit();
+    try mp.addReader(reader_hist);
+
+    const meter = try mp.getMeter(.{ .name = "flat-memory" });
+    const counter = try meter.createCounter(u64, .{ .name = "requests" });
+
+    // Warm up the series so both pipelines allocate their storage slots once.
+    try counter.add(1, .{ "route", @as([]const u8, "/api") });
+    const baseline_live_bytes = tracked.allocated_bytes - tracked.freed_bytes;
+
+    // 1,000,000 measurements across the same series must allocate 0 additional bytes.
+    for (0..1_000_000) |_| {
+        try counter.add(1, .{ "route", @as([]const u8, "/api") });
+    }
+    const after_live_bytes = tracked.allocated_bytes - tracked.freed_bytes;
+    try std.testing.expectEqual(baseline_live_bytes, after_live_bytes);
+
+    try reader_sum.collect();
+    try reader_hist.collect();
+
+    const sum_data = try me_sum.in_memory.fetch(tracked_alloc);
+    defer {
+        for (sum_data) |*m| m.deinit(tracked_alloc);
+        tracked_alloc.free(sum_data);
+    }
+    const hist_data = try me_hist.in_memory.fetch(tracked_alloc);
+    defer {
+        for (hist_data) |*m| m.deinit(tracked_alloc);
+        tracked_alloc.free(hist_data);
+    }
+
+    try std.testing.expectEqual(@as(i64, 1_000_001), sum_data[0].data.int[0].value);
+    try std.testing.expectEqual(@as(u64, 1_000_001), hist_data[0].data.histogram[0].value.count);
+}
+
+fn pipelineLifecycleAllocationFailure(allocator: std.mem.Allocator) !void {
+    const InMemoryExporter = @import("exporters/in_memory.zig").InMemoryExporter;
+    const io = std.testing.io;
+
+    // Set up reader/exporter with testing.allocator so OOM injection targets
+    // MeterProvider, Pipeline, instruments, and collection paths directly.
+    var in_mem = try InMemoryExporter.init(std.testing.allocator, io);
+    defer in_mem.deinit();
+    const metric_exporter = try MetricExporter.new(std.testing.allocator, io, &in_mem.exporter);
+    metric_exporter.temporality = view.TemporalityDelta;
+    const reader = try MetricReader.init(std.testing.allocator, io, metric_exporter);
+    defer reader.deinit();
+
+    const mp = try MeterProvider.init(allocator, io, null);
+    defer mp.deinit();
+
+    const meter = try mp.getMeter(.{ .name = "oom-test" });
+    const counter = try meter.createCounter(u64, .{ .name = "before" });
+
+    try mp.addReader(reader);
+    const after = try meter.createCounter(u64, .{ .name = "after" });
+
+    try counter.add(3, .{ "k", @as([]const u8, "v") });
+    try after.add(4, .{});
+
+    const collected = try reader.pipeline.?.collect(allocator, mp);
+    defer {
+        for (collected) |*m| m.deinit(allocator);
+        allocator.free(collected);
+    }
+    try std.testing.expectEqual(@as(usize, 2), collected.len);
+}
+
+test "pipeline: lifecycle handles allocation failures without leaks or dangling sinks" {
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        const result = pipelineLifecycleAllocationFailure(failing.allocator());
+        if (!failing.has_induced_failure) {
+            try result;
+            break;
+        }
+        result catch |err| switch (err) {
+            error.OutOfMemory => {},
+            else => return err,
+        };
+    }
+}
+
+test "pipeline: AggregatedMetrics.fetch fails explicitly on synchronous instruments" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const mp = try MeterProvider.init(allocator, io, null);
+    defer mp.deinit();
+    const meter = try mp.getMeter(.{ .name = "obsolete-fetch" });
+    _ = try meter.createCounter(u64, .{ .name = "requests" });
+
+    try std.testing.expectError(
+        error.SynchronousCollectionRequiresMetricReader,
+        AggregatedMetrics.fetch(allocator, meter, mp.views.items, null),
+    );
+}
+
+test "pipeline: detachReader ignores reader owned by another provider" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const mp_a = try MeterProvider.init(allocator, io, null);
+    defer mp_a.deinit();
+    const mp_b = try MeterProvider.init(allocator, io, null);
+    defer mp_b.deinit();
+
+    const me = try MetricExporter.InMemory(allocator, io, view.TemporalityDelta, null);
+    defer me.in_memory.deinit();
+    const reader = try MetricReader.init(allocator, io, me.exporter);
+    defer reader.deinit();
+    try mp_a.addReader(reader);
+
+    const meter = try mp_a.getMeter(.{ .name = "cross-provider" });
+    const counter = try meter.createCounter(u64, .{ .name = "hits" });
+    try counter.add(5, .{});
+
+    // Must be a no-op because `reader` belongs to `mp_a`, not `mp_b`.
+    mp_b.detachReader(reader);
+    try std.testing.expectEqual(mp_a, reader.meterProvider.?);
+    try std.testing.expect(reader.pipeline != null);
+
+    try reader.collect();
+    const data = try me.in_memory.fetch(allocator);
+    defer {
+        for (data) |*m| m.deinit(allocator);
+        allocator.free(data);
+    }
+    try std.testing.expectEqual(@as(usize, 1), data.len);
+    try std.testing.expectEqual(@as(i64, 5), data[0].data.int[0].value);
+}
+
+test "pipeline: addView metadata or reservoir update preserves uncollected measurements" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const CustomFactory = struct {
+        fn create(a: std.mem.Allocator, i: std.Io, options: exemplar.ReservoirOptions) !exemplar.ExemplarReservoir {
+            return exemplar.SimpleFixedSizeExemplarReservoir.init(a, i, options.fixed_size);
+        }
+    };
+
+    const mp = try MeterProvider.init(allocator, io, null);
+    defer mp.deinit();
+    const me = try MetricExporter.InMemory(allocator, io, view.TemporalityDelta, null);
+    defer me.in_memory.deinit();
+    const reader = try MetricReader.init(allocator, io, me.exporter);
+    defer reader.deinit();
+    try mp.addReader(reader);
+
+    const meter = try mp.getMeter(.{ .name = "metadata-preserve" });
+    const counter = try meter.createCounter(u64, .{ .name = "requests" });
+    try counter.add(7, .{});
+
+    try mp.addView(.{
+        .instrument_selector = .{ .name = "requests" },
+        .name = "requests_renamed",
+        .description = "renamed description",
+        .exemplar_reservoir = CustomFactory.create,
+        .aggregation = .Sum,
+        .temporality = .Delta,
+    });
+    try counter.add(3, .{});
+
+    try reader.collect();
+    const data = try me.in_memory.fetch(allocator);
+    defer {
+        for (data) |*m| m.deinit(allocator);
+        allocator.free(data);
+    }
+    try std.testing.expectEqual(@as(usize, 1), data.len);
+    try std.testing.expectEqualStrings("requests_renamed", data[0].instrumentOptions.name);
+    try std.testing.expectEqualStrings("renamed description", data[0].instrumentOptions.description.?);
+    try std.testing.expectEqual(@as(i64, 10), data[0].data.int[0].value);
+}
+
+test "pipeline: addView rebinding is atomic on allocation failure" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var failing = std.testing.FailingAllocator.init(allocator, .{});
+    const falloc = failing.allocator();
+
+    const mp = try MeterProvider.init(falloc, io, null);
+    defer mp.deinit();
+    const me = try MetricExporter.InMemory(allocator, io, view.TemporalityDelta, null);
+    defer me.in_memory.deinit();
+    const reader = try MetricReader.init(allocator, io, me.exporter);
+    defer reader.deinit();
+    try mp.addReader(reader);
+
+    const meter = try mp.getMeter(.{ .name = "atomic-view" });
+    const counter = try meter.createCounter(u64, .{ .name = "c1" });
+    try counter.add(11, .{});
+
+    const new_view = view.View{
+        .instrument_selector = .{ .name = "c1" },
+        .aggregation = .{ .ExplicitBucketHistogram = .{ .buckets = &.{ 1.0, 10.0 } } },
+        .temporality = .Delta,
+    };
+
+    // Fail at every possible allocation point inside addView.
+    var fail_offset: usize = 0;
+    while (true) : (fail_offset += 1) {
+        failing.has_induced_failure = false;
+        failing.fail_index = failing.alloc_index + fail_offset;
+        const res = mp.addView(new_view);
+        failing.fail_index = std.math.maxInt(usize);
+        if (!failing.has_induced_failure) {
+            try res;
+            break;
+        }
+        try std.testing.expectError(error.OutOfMemory, res);
+        // Provider views and existing counter storage must remain untouched.
+        try std.testing.expectEqual(@as(usize, 0), mp.views.items.len);
+        try std.testing.expect(counter.storages.items[0].storage == .sum_int);
+    }
+}
+
+test "pipeline: observable callback failure preserves sync metrics and re-entrant callback does not deadlock" {
+    const Async = @import("../../api/metrics/async_instrument.zig");
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const Callbacks = struct {
+        fn failingObserve(_: Async.ObservedContext, _: std.mem.Allocator) Async.MetricObserveError!MeasurementsData {
+            return Async.MetricObserveError.CallbackExecutionFailed;
+        }
+        fn reentrantObserve(ctx: Async.ObservedContext, alloc: std.mem.Allocator) Async.MetricObserveError!MeasurementsData {
+            const provider = ctx.into(MeterProvider).?;
+            _ = provider.getMeter(.{ .name = "callback-meter" }) catch return Async.MetricObserveError.CallbackExecutionFailed;
+            const pts = try alloc.alloc(DataPoint(i64), 1);
+            pts[0] = .{ .value = 42 };
+            return .{ .int = pts };
+        }
+    };
+
+    const mp = try MeterProvider.init(allocator, io, null);
+    defer mp.deinit();
+    const me = try MetricExporter.InMemory(allocator, io, view.TemporalityDelta, null);
+    defer me.in_memory.deinit();
+    const reader = try MetricReader.init(allocator, io, me.exporter);
+    defer reader.deinit();
+    try mp.addReader(reader);
+
+    const meter = try mp.getMeter(.{ .name = "async-resilience" });
+    const counter = try meter.createCounter(u64, .{ .name = "sync_counter" });
+    try counter.add(9, .{});
+
+    var failing_cbs = [_]Async.ObserveMeasures{Callbacks.failingObserve};
+    _ = try meter.createObservableCounter(.{ .name = "failing_async" }, .{}, &failing_cbs);
+
+    var reentrant_cbs = [_]Async.ObserveMeasures{Callbacks.reentrantObserve};
+    _ = try meter.createObservableGauge(.{ .name = "reentrant_async" }, Async.ObservedContext.from(mp), &reentrant_cbs);
+
+    try reader.collect();
+    const data = try me.in_memory.fetch(allocator);
+    defer {
+        for (data) |*m| m.deinit(allocator);
+        allocator.free(data);
+    }
+    try std.testing.expectEqual(@as(usize, 2), data.len);
+}
+
+test "pipeline: two readers track independent observable collection windows" {
+    const Async = @import("../../api/metrics/async_instrument.zig");
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const Observer = struct {
+        fn observe(ctx: Async.ObservedContext, alloc: std.mem.Allocator) Async.MetricObserveError!MeasurementsData {
+            const val = ctx.into(i64).?.*;
+            const pts = try alloc.alloc(DataPoint(i64), 1);
+            pts[0] = .{ .value = val };
+            return .{ .int = pts };
+        }
+    };
+
+    const mp = try MeterProvider.init(allocator, io, null);
+    defer mp.deinit();
+
+    const me_a = try MetricExporter.InMemory(allocator, io, view.TemporalityDelta, null);
+    defer me_a.in_memory.deinit();
+    const reader_a = try MetricReader.init(allocator, io, me_a.exporter);
+    defer reader_a.deinit();
+    try mp.addReader(reader_a);
+
+    const me_b = try MetricExporter.InMemory(allocator, io, view.TemporalityDelta, null);
+    defer me_b.in_memory.deinit();
+    const reader_b = try MetricReader.init(allocator, io, me_b.exporter);
+    defer reader_b.deinit();
+    try mp.addReader(reader_b);
+
+    const meter = try mp.getMeter(.{ .name = "obs-windows" });
+    var total: i64 = 10;
+    var cbs = [_]Async.ObserveMeasures{Observer.observe};
+    _ = try meter.createObservableCounter(.{ .name = "cpu" }, Async.ObservedContext.from(&total), &cbs);
+
+    // Reader A collects twice; Reader B has not collected yet.
+    try reader_a.collect();
+    {
+        const d = try me_a.in_memory.fetch(allocator);
+        defer {
+            for (d) |*m| m.deinit(allocator);
+            allocator.free(d);
+        }
+        try std.testing.expectEqual(@as(i64, 10), d[0].data.int[0].value);
+    }
+    total = 25;
+    try reader_a.collect();
+    const a_second_time = blk: {
+        const d = try me_a.in_memory.fetch(allocator);
+        defer {
+            for (d) |*m| m.deinit(allocator);
+            allocator.free(d);
+        }
+        try std.testing.expectEqual(@as(i64, 15), d[0].data.int[0].value);
+        break :blk d[0].data.int[0].timestamps.?.time_ns;
+    };
+
+    // Reader B's first collection must see the full 25 AND its own window start (< a_second_time),
+    // not Reader A's last collection timestamp.
+    try reader_b.collect();
+    {
+        const d = try me_b.in_memory.fetch(allocator);
+        defer {
+            for (d) |*m| m.deinit(allocator);
+            allocator.free(d);
+        }
+        try std.testing.expectEqual(@as(i64, 25), d[0].data.int[0].value);
+        const start_b = d[0].data.int[0].timestamps.?.start_time_ns.?;
+        try std.testing.expect(start_b < a_second_time);
+    }
+}

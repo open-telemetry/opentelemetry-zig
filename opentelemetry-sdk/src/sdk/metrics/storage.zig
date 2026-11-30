@@ -150,6 +150,39 @@ pub const SumStorage = struct {
         dp.exemplars = &.{};
     }
 
+    /// Fold a measurement into the pre-aggregated sum series, borrowing the `attributes` slice
+    /// for the duration of the call: the caller keeps it and may reuse or free it as soon as
+    /// this returns.
+    ///
+    /// A measurement of a series already kept, or of the overflow series, is recorded without
+    /// copying the attributes. Only a series seen for the first time keeps a copy of them, keys
+    /// and string values included, so nothing the caller lent needs to outlive the call.
+    pub fn record(self: *SumStorage, comptime T: type, value: T, attributes: ?[]const Attribute, exemplar_filter: exemplar.ExemplarFilter) !void {
+        const existing = self.aggregated_points.getPtr(toKey(attributes)) orelse existing: {
+            const at_limit = self.cardinality_limit > 0 and self.aggregated_points.count() >= self.cardinality_limit - 1;
+            if (at_limit) {
+                if (self.aggregated_points.getPtr(overflow_key)) |overflow_ptr| break :existing overflow_ptr;
+            }
+
+            // A new series, which keeps its own copy of the attributes.
+            var dp = DataPoint(T){
+                .value = value,
+                .attributes = if (attributes) |attrs| try exemplar.Exemplar.copyAttributes(self.allocator, attrs) else null,
+                .attributes_owned = attributes != null,
+            };
+            defer dp.deinit(self.allocator);
+            return self.recordPoint(T, &dp, true, exemplar_filter);
+        };
+
+        // Nothing below can fail, so a captured sample always reaches the series.
+        const candidate = try exemplar.Exemplar.capture(T, self.allocator, self.io, value, attributes, exemplar_filter);
+        existing.value += @as(i64, @intCast(value));
+        if (candidate) |sample| {
+            if (existing.exemplar_candidate) |*prev| prev.deinit(self.allocator);
+            existing.exemplar_candidate = sample;
+        }
+    }
+
     /// Snapshot the current aggregated points for collection.
     pub fn snapshot(self: *SumStorage, allocator: std.mem.Allocator, end_time_ns: *u64) ![]DataPoint(i64) {
         return copyNormalizedPoints(i64, i64, allocator, self.io, self.aggregated_points.values(), end_time_ns);

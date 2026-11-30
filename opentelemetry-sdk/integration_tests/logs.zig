@@ -37,13 +37,9 @@ fn testLogs(
     var simple_processor = logs_sdk.SimpleLogRecordProcessor.init(io, exporter);
     const processor = simple_processor.asLogRecordProcessor();
 
-    const service_name: []const u8 = "integration-test";
-    const resource_attrs = try sdk.Attributes.from(allocator, .{
-        "service.name", service_name,
-    });
-    defer if (resource_attrs) |attrs| allocator.free(attrs);
-
-    var provider = try logs_sdk.LoggerProvider.init(allocator, io, resource_attrs);
+    var provider = try logs_sdk.LoggerProvider.init(allocator, io, &sdk.attributes.fromPairs(.{
+        .{ "service.name", "integration-test" },
+    }));
     defer provider.deinit();
 
     try provider.addLogRecordProcessor(processor);
@@ -112,13 +108,9 @@ fn testLogsWithCompression(
     var simple_processor = logs_sdk.SimpleLogRecordProcessor.init(io, exporter);
     const processor = simple_processor.asLogRecordProcessor();
 
-    const service_name: []const u8 = "integration-test-compression";
-    const resource_attrs = try sdk.Attributes.from(allocator, .{
-        "service.name", service_name,
-    });
-    defer if (resource_attrs) |attrs| allocator.free(attrs);
-
-    var provider = try logs_sdk.LoggerProvider.init(allocator, io, resource_attrs);
+    var provider = try logs_sdk.LoggerProvider.init(allocator, io, &sdk.attributes.fromPairs(.{
+        .{ "service.name", "integration-test-compression" },
+    }));
     defer provider.deinit();
 
     try provider.addLogRecordProcessor(processor);

@@ -11,7 +11,6 @@ const SimpleLogRecordProcessor = @import("../../sdk/logs/log_record_processor.zi
 const BatchingLogRecordProcessor = @import("../../sdk/logs/log_record_processor.zig").BatchingLogRecordProcessor;
 const LogRecordProcessor = @import("../../sdk/logs/log_record_processor.zig").LogRecordProcessor;
 const Attribute = @import("../../attributes.zig").Attribute;
-const Attributes = @import("../../attributes.zig").Attributes;
 const flattenAttributes = @import("../../attributes.zig").flatten;
 const attributesFromPairs = @import("../../attributes.zig").fromPairs;
 const semconv = @import("opentelemetry-semconv");
@@ -605,17 +604,11 @@ test "LoggerProvider with custom resource" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    const service_name: []const u8 = "my-service";
-    const service_version: []const u8 = "1.0.0";
-    const deployment_env: []const u8 = "production";
-    const resource_attrs = try Attributes.from(allocator, .{
-        semconv.attribute.service_name.name,                service_name,
-        semconv.attribute.service_version.name,             service_version,
-        semconv.attribute.deployment_environment_name.name, deployment_env,
-    });
-    defer if (resource_attrs) |attrs| allocator.free(attrs);
-
-    var provider = try LoggerProvider.init(allocator, io, resource_attrs);
+    var provider = try LoggerProvider.init(allocator, io, &attributesFromPairs(.{
+        .{ semconv.attribute.service_name, "my-service" },
+        .{ semconv.attribute.service_version, "1.0.0" },
+        .{ semconv.attribute.deployment_environment_name, "production" },
+    }));
     defer provider.deinit();
 
     try std.testing.expect(provider.resource != null);
@@ -627,14 +620,6 @@ test "LoggerProvider with custom resource" {
 test "Logger log records inherit resource from provider" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
-
-    const service_name: []const u8 = "test-service";
-    const host_name: []const u8 = "test-host";
-    const resource_attrs = try Attributes.from(allocator, .{
-        semconv.attribute.service_name.name, service_name,
-        semconv.attribute.host_name.name,    host_name,
-    });
-    defer if (resource_attrs) |attrs| allocator.free(attrs);
 
     // Mock exporter that captures the log record
     const MockExporter = struct {
@@ -665,7 +650,10 @@ test "Logger log records inherit resource from provider" {
     var processor = SimpleLogRecordProcessor.init(io, exporter);
     const log_processor = processor.asLogRecordProcessor();
 
-    var provider = try LoggerProvider.init(allocator, io, resource_attrs);
+    var provider = try LoggerProvider.init(allocator, io, &attributesFromPairs(.{
+        .{ semconv.attribute.service_name, "test-service" },
+        .{ semconv.attribute.host_name, "test-host" },
+    }));
     defer provider.deinit();
 
     try provider.addLogRecordProcessor(log_processor);

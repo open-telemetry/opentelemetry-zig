@@ -1530,6 +1530,8 @@ test "aggregated metrics deduplicated from meter with attributes" {
 
     try std.testing.expectEqualDeep(DataPoint(i64){
         .attributes = attrs,
+        // The series copied what the counter was lent, so the point frees it.
+        .attributes_owned = true,
         .value = 4,
         .timestamps = deduped.?.int[0].timestamps orelse @panic("missing timestamps"),
     }, deduped.?.int[0]);

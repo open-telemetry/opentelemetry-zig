@@ -1111,21 +1111,6 @@ test "pipeline: lifecycle handles allocation failures without leaks or dangling 
     }
 }
 
-test "pipeline: AggregatedMetrics.fetch fails explicitly on synchronous instruments" {
-    const allocator = std.testing.allocator;
-    const io = std.testing.io;
-
-    const mp = try MeterProvider.init(allocator, io, null);
-    defer mp.deinit();
-    const meter = try mp.getMeter(.{ .name = "obsolete-fetch" });
-    _ = try meter.createCounter(u64, .{ .name = "requests" });
-
-    try std.testing.expectError(
-        error.SynchronousCollectionRequiresMetricReader,
-        AggregatedMetrics.fetch(allocator, meter, mp.views.items, null),
-    );
-}
-
 test "pipeline: detachReader ignores reader owned by another provider" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;

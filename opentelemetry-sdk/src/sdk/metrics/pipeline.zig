@@ -429,6 +429,22 @@ pub const Pipeline = struct {
         };
     }
 
+    /// Merge the views matching `instr` and pick this reader's aggregation for it.
+    fn resolveViews(
+        self: *const Pipeline,
+        instr: *const Instrument,
+        scope: *const InstrumentationScope,
+        views: []const view.View,
+    ) !struct { view.CombinedViewConfig, view.Aggregation } {
+        var config = view.CombinedViewConfig.init(instr.kind);
+        for (views) |*v| {
+            if (v.matches(instr, scope)) config.applyView(v);
+        }
+        const agg = config.combinedAggregation(self.reader.aggregation);
+        try agg.validate();
+        return .{ config, agg };
+    }
+
     fn resolveOptions(base_opts: InstrumentOptions, config: view.CombinedViewConfig) InstrumentOptions {
         var opts = base_opts;
         if (config.name) |name_override| opts.name = name_override;
@@ -464,36 +480,6 @@ pub const Pipeline = struct {
         return sink;
     }
 
-    /// Resolve views for `instr` and bind a StorageSink to it (unless Drop).
-    pub fn bindInstrument(
-        self: *Pipeline,
-        instr: *Instrument,
-        scope: *const InstrumentationScope,
-        views: []const view.View,
-    ) !void {
-        const lock_ptr = instr.syncLock() orelse return;
-
-        var config = view.CombinedViewConfig.init(instr.kind);
-        for (views) |*v| {
-            if (v.matches(instr, scope)) config.applyView(v);
-        }
-        const agg = config.combinedAggregation(self.reader.aggregation);
-        try agg.validate();
-
-        if (agg == .Drop) return;
-
-        const sink = try self.createSink(instr, scope, lock_ptr, config, agg);
-        errdefer {
-            sink.deinit();
-            self.allocator.destroy(sink);
-        }
-
-        try self.sinks.append(self.allocator, sink);
-        errdefer _ = self.sinks.pop();
-
-        try instr.addStorageSink(sink);
-    }
-
     /// Remove and destroy any StorageSink bound to `instr` in this pipeline.
     pub fn unbindInstrument(self: *Pipeline, instr: *Instrument) void {
         const instr_id = @intFromPtr(instr);
@@ -522,13 +508,7 @@ pub const Pipeline = struct {
     ) !PendingRebind {
         const lock_ptr = instr.syncLock() orelse return .noop;
         const instr_id = @intFromPtr(instr);
-
-        var config = view.CombinedViewConfig.init(instr.kind);
-        for (views) |*v| {
-            if (v.matches(instr, scope)) config.applyView(v);
-        }
-        const agg = config.combinedAggregation(self.reader.aggregation);
-        try agg.validate();
+        const config, const agg = try self.resolveViews(instr, scope, views);
 
         var existing_sink: ?*StorageSink = null;
         for (self.sinks.items) |sink| {
@@ -571,9 +551,9 @@ pub const Pipeline = struct {
         } };
     }
 
-    /// Re-evaluate views for `instr` (e.g. after MeterProvider.addView).
-    /// Replaces the existing sink only if aggregation or attribute filtering changed.
-    pub fn rebindInstrument(
+    /// Resolve views for `instr` and bind a StorageSink to it, unless the aggregation is Drop.
+    /// An existing sink is replaced only if aggregation or attribute filtering changed.
+    pub fn bindInstrument(
         self: *Pipeline,
         instr: *Instrument,
         scope: *const InstrumentationScope,
@@ -698,12 +678,7 @@ pub const Pipeline = struct {
                     else => continue,
                 }
 
-                var config = view.CombinedViewConfig.init(instr.kind);
-                for (mp.views.items) |*v| {
-                    if (v.matches(instr, &meter.scope)) config.applyView(v);
-                }
-                const aggregation_type = config.combinedAggregation(self.reader.aggregation);
-                try aggregation_type.validate();
+                const config, const aggregation_type = try self.resolveViews(instr, &meter.scope, mp.views.items);
                 if (aggregation_type == .Drop) continue;
 
                 try tasks.append(allocator, .{

@@ -135,22 +135,26 @@ pub const MeterProvider = struct {
                     break;
                 }
             }
-
-            var meter_iter = self.meters.valueIterator();
-            while (meter_iter.next()) |meter| {
-                meter.mx.lockUncancelable(meter.io);
-                defer meter.mx.unlock(meter.io);
-
-                var instr_iter = meter.instruments.valueIterator();
-                while (instr_iter.next()) |instr| {
-                    instr.*.removeStorageSinksForPipeline(pipeline);
-                }
-            }
+            self.unbindPipelineUnlocked(pipeline);
             break :blk pipeline;
         };
         self.mx.unlock(self.io);
 
         if (detached_pipeline) |p| p.release();
+    }
+
+    /// Remove the sinks of `pipeline` from every instrument. Caller holds `self.mx`.
+    fn unbindPipelineUnlocked(self: *Self, pipeline: *Pipeline) void {
+        var meter_iter = self.meters.valueIterator();
+        while (meter_iter.next()) |meter| {
+            meter.mx.lockUncancelable(meter.io);
+            defer meter.mx.unlock(meter.io);
+
+            var instr_iter = meter.instruments.valueIterator();
+            while (instr_iter.next()) |instr| {
+                instr.*.removeStorageSinksForPipeline(pipeline);
+            }
+        }
     }
 
     /// Immediately export all metrics that have not yet been exported across all registered MetricReaders.
@@ -287,15 +291,7 @@ pub const MeterProvider = struct {
         const exemplar_filter: exemplar.ExemplarFilter = if (self.sdk_disabled) .always_off else if (self.config) |cfg| cfg.metrics_config.exemplar_filter else .trace_based;
         const pipeline = try Pipeline.init(self.allocator, self.io, m, cardinality_limit, exemplar_filter);
         errdefer {
-            var meter_iter = self.meters.valueIterator();
-            while (meter_iter.next()) |meter| {
-                meter.mx.lockUncancelable(meter.io);
-                defer meter.mx.unlock(meter.io);
-                var instr_iter = meter.instruments.valueIterator();
-                while (instr_iter.next()) |instr| {
-                    instr.*.removeStorageSinksForPipeline(pipeline);
-                }
-            }
+            self.unbindPipelineUnlocked(pipeline);
             pipeline.release();
         }
 

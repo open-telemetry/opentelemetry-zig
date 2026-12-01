@@ -255,17 +255,6 @@ pub const Instrument = struct {
         };
     }
 
-    pub fn addStorageSink(self: *Self, sink: *StorageSink) !void {
-        switch (self.data) {
-            .ObservableCounter, .ObservableUpDownCounter, .ObservableGauge => {},
-            inline else => |i| {
-                i.lock.lockUncancelable(i.io);
-                defer i.lock.unlock(i.io);
-                try i.storages.append(i.allocator, sink);
-            },
-        }
-    }
-
     pub fn removeStorageSink(self: *Self, sink: *StorageSink) void {
         switch (self.data) {
             .ObservableCounter, .ObservableUpDownCounter, .ObservableGauge => {},

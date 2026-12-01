@@ -149,8 +149,7 @@ pub const StorageSink = struct {
             .max_scale = if (self.storage == .exponential_histogram) self.storage.exponential_histogram.max_scale else 0,
             .max_size = if (self.storage == .exponential_histogram) self.storage.exponential_histogram.max_size else 0,
             .record_min_max = switch (self.storage) {
-                .explicit_histogram => |s| s.record_min_max,
-                .exponential_histogram => |s| s.record_min_max,
+                inline .explicit_histogram, .exponential_histogram => |s| s.record_min_max,
                 else => false,
             },
         };
@@ -678,7 +677,10 @@ pub const Pipeline = struct {
                     else => continue,
                 }
 
-                const config, const aggregation_type = try self.resolveViews(instr, &meter.scope, mp.views.items);
+                const config, const aggregation_type = self.resolveViews(instr, &meter.scope, mp.views.items) catch |err| {
+                    log.err("failed to resolve views for instrument {s}: {}", .{ instr.opts.name, err });
+                    continue;
+                };
                 if (aggregation_type == .Drop) continue;
 
                 try tasks.append(allocator, .{
@@ -1321,4 +1323,72 @@ test "pipeline: two readers track independent observable collection windows" {
         const start_b = d[0].data.int[0].timestamps.?.start_time_ns.?;
         try std.testing.expect(start_b < a_second_time);
     }
+}
+
+test "pipeline: invalid observable aggregation logs error and preserves healthy metrics" {
+    const Async = @import("../../api/metrics/async_instrument.zig");
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const Callbacks = struct {
+        var invalid_callback_called: bool = false;
+
+        fn selectAggregation(kind: Kind) view.Aggregation {
+            return switch (kind) {
+                .ObservableCounter => .{ .ExponentialBucketHistogram = .{
+                    .max_scale = 10,
+                    .max_size = 1,
+                    .record_min_max = false,
+                } },
+                else => view.DefaultAggregation(kind),
+            };
+        }
+
+        fn unexpectedObserve(_: Async.ObservedContext, _: std.mem.Allocator) Async.MetricObserveError!MeasurementsData {
+            invalid_callback_called = true;
+            return error.CallbackExecutionFailed;
+        }
+
+        fn observe(_: Async.ObservedContext, alloc: std.mem.Allocator) Async.MetricObserveError!MeasurementsData {
+            const pts = try alloc.alloc(DataPoint(i64), 1);
+            pts[0] = .{ .value = 7 };
+            return .{ .int = pts };
+        }
+    };
+    Callbacks.invalid_callback_called = false;
+
+    const mp = try MeterProvider.init(allocator, io, null);
+    defer mp.deinit();
+    const me = try MetricExporter.InMemory(allocator, io, view.TemporalityDelta, Callbacks.selectAggregation);
+    defer me.in_memory.deinit();
+    const reader = try MetricReader.init(allocator, io, me.exporter);
+    defer reader.deinit();
+    try mp.addReader(reader);
+
+    const meter = try mp.getMeter(.{ .name = "invalid-async-view" });
+    const counter = try meter.createCounter(u64, .{ .name = "healthy_sync" });
+    try counter.add(5, .{});
+
+    var invalid_cbs = [_]Async.ObserveMeasures{Callbacks.unexpectedObserve};
+    _ = try meter.createObservableCounter(.{ .name = "invalid_async_counter" }, .{}, &invalid_cbs);
+
+    var obs_cbs = [_]Async.ObserveMeasures{Callbacks.observe};
+    _ = try meter.createObservableGauge(.{ .name = "healthy_async_gauge" }, .{}, &obs_cbs);
+
+    try reader.collect();
+    try std.testing.expect(!Callbacks.invalid_callback_called);
+    const data = try me.in_memory.fetch(allocator);
+    defer {
+        for (data) |*m| m.deinit(allocator);
+        allocator.free(data);
+    }
+    try std.testing.expectEqual(@as(usize, 2), data.len);
+    var saw_sync = false;
+    var saw_async = false;
+    for (data) |m| {
+        if (std.mem.eql(u8, m.instrumentOptions.name, "healthy_sync")) saw_sync = true;
+        if (std.mem.eql(u8, m.instrumentOptions.name, "healthy_async_gauge")) saw_async = true;
+    }
+    try std.testing.expect(saw_sync);
+    try std.testing.expect(saw_async);
 }

@@ -175,6 +175,8 @@ pub fn aggregateExponentialBucketHistogram(
 
         const result = try aggregated_state.getOrPut(attributes);
         if (!result.found_existing) {
+            // Until the copy succeeds the key is the caller's array, which the cleanup above must not free
+            errdefer aggregated_state.removeByPtr(result.key_ptr);
             result.value_ptr.* = ExponentialHistogramState.init(max_scale);
             // Duplicate the attributes for the new entry
             result.key_ptr.* = Attributes.with(try attributes.dupe(allocator));
@@ -192,14 +194,17 @@ pub fn aggregateExponentialBucketHistogram(
 
     // Convert aggregated state to final data points
     var result_data_points = try allocator.alloc(DataPoint(ExponentialHistogramDataPoint), aggregated_state.count());
-    var iter = aggregated_state.iterator();
     var idx: usize = 0;
+    errdefer {
+        for (result_data_points[0..idx]) |*dp| dp.deinit(allocator);
+        allocator.free(result_data_points);
+    }
+    var iter = aggregated_state.iterator();
     while (iter.next()) |entry| {
-        const exp_hist = try entry.value_ptr.toDataPoint(allocator);
-        result_data_points[idx] = DataPoint(ExponentialHistogramDataPoint){
-            .value = exp_hist,
-            .attributes = try entry.key_ptr.dupe(allocator),
-        };
+        var point = DataPoint(ExponentialHistogramDataPoint){ .value = try entry.value_ptr.toDataPoint(allocator) };
+        errdefer point.deinit(allocator);
+        point.attributes = try entry.key_ptr.dupe(allocator);
+        result_data_points[idx] = point;
         idx += 1;
     }
 

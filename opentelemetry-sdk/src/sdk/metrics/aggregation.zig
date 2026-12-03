@@ -702,6 +702,28 @@ test "clean up after a memory allocation failure while shrinking the exponential
     try std.testing.expect(state.negative_buckets.get(-1) == 1);
 }
 
+fn aggregateExponentialBucketHistogramAllocationFailure(allocator: std.mem.Allocator) !void {
+    // Like AggregatedMetrics.aggregate, the caller owns the input attribute arrays and frees them afterwards.
+    var data_points = [_]DataPoint(f64){
+        .{ .value = 1.5, .attributes = null },
+        .{ .value = -3, .attributes = null },
+    };
+    defer for (&data_points) |*dp| dp.deinit(allocator);
+    data_points[0].attributes = try allocator.dupe(Attribute, &.{.{ .key = "a", .value = .{ .int = 0 } }});
+
+    const result = try aggregateExponentialBucketHistogram(f64, allocator, &data_points, 0, 160, true, true);
+    defer {
+        for (result) |*dp| dp.deinit(allocator);
+        allocator.free(result);
+    }
+
+    try std.testing.expectEqual(@as(usize, 2), result.len);
+}
+
+test "exponential bucket histogram aggregation handles allocation failures without leaks or double-frees" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, aggregateExponentialBucketHistogramAllocationFailure, .{});
+}
+
 test "exponential histogram scale does not fall below lower limit" {
     const allocator = std.testing.allocator;
 

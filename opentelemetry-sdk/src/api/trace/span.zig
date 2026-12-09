@@ -197,25 +197,41 @@ pub const TraceState = struct {
         return new_state;
     }
 
+    /// Validate one part of a TraceState key (a simple key, a tenant ID or a
+    /// system ID) against the characters shared by all three productions.
+    fn isValidTraceStateKeyPart(part: []const u8, max_len: usize, first_may_be_digit: bool) bool {
+        if (part.len == 0 or part.len > max_len) return false;
+
+        if (!std.ascii.isLower(part[0]) and !(first_may_be_digit and std.ascii.isDigit(part[0]))) return false;
+        for (part[1..]) |c| {
+            if (!std.ascii.isLower(c) and !std.ascii.isDigit(c) and c != '_' and c != '-' and c != '*' and c != '/') return false;
+        }
+        return true;
+    }
+
     /// Validate TraceState key according to W3C specification
     fn isValidTraceStateKey(key: []const u8) bool {
         if (key.len == 0 or key.len > 256) return false;
 
-        // Key format: (lcalpha | digit) 0*255(lcalpha | digit | "_" | "-"| "*" | "/")
-        // Or: (lcalpha | digit) 0*240(lcalpha | digit | "_" | "-"| "*" | "/") "@" (lcalpha | digit) 0*13(lcalpha | digit | "_" | "-"| "*" | "/")
-        for (key, 0..) |c, i| {
-            if (i == 0) {
-                if (!std.ascii.isLower(c) and !std.ascii.isDigit(c)) return false;
-            } else {
-                if (!std.ascii.isLower(c) and !std.ascii.isDigit(c) and c != '_' and c != '-' and c != '*' and c != '/' and c != '@') return false;
-            }
+        // Key format: simple-key = lcalpha 0*255(lcalpha | DIGIT | "_" | "-" | "*" | "/")
+        // Or: multi-tenant-key = tenant-id "@" system-id, where
+        // tenant-id = (lcalpha | DIGIT) 0*240(lcalpha | DIGIT | "_" | "-" | "*" | "/")
+        // system-id = lcalpha 0*13(lcalpha | DIGIT | "_" | "-" | "*" | "/")
+        if (std.mem.indexOfScalar(u8, key, '@')) |at| {
+            // A second "@" is not allowed in either part.
+            if (std.mem.indexOfScalarPos(u8, key, at + 1, '@') != null) return false;
+            return isValidTraceStateKeyPart(key[0..at], 241, true) and
+                isValidTraceStateKeyPart(key[at + 1 ..], 14, false);
         }
-        return true;
+        return isValidTraceStateKeyPart(key, 256, false);
     }
 
     /// Validate TraceState value according to W3C specification
     fn isValidTraceStateValue(value: []const u8) bool {
         if (value.len == 0 or value.len > 256) return false;
+
+        // The value must end with a non-blank character.
+        if (value[value.len - 1] == ' ') return false;
 
         // Value can contain any character except ',' and '='
         for (value) |c| {
@@ -752,6 +768,65 @@ test "TraceState validation" {
 
     // Test invalid value (contains equals)
     try std.testing.expectError(error.InvalidTraceStateValue, trace_state.insert(allocator, "key", "val=ue"));
+
+    // Test invalid value (ends with a space)
+    try std.testing.expectError(error.InvalidTraceStateValue, trace_state.insert(allocator, "key", "value "));
+
+    // Test invalid simple key (starts with a digit)
+    try std.testing.expectError(error.InvalidTraceStateKey, trace_state.insert(allocator, "1key", "value"));
+
+    // Test invalid multi-tenant keys (more than one "@")
+    try std.testing.expectError(error.InvalidTraceStateKey, trace_state.insert(allocator, "vendor@@system", "value"));
+    try std.testing.expectError(error.InvalidTraceStateKey, trace_state.insert(allocator, "a@b@c", "value"));
+
+    // Test invalid multi-tenant key (empty system ID)
+    try std.testing.expectError(error.InvalidTraceStateKey, trace_state.insert(allocator, "vendor@", "value"));
+
+    // Test invalid multi-tenant key (empty tenant ID)
+    try std.testing.expectError(error.InvalidTraceStateKey, trace_state.insert(allocator, "@system", "value"));
+
+    // Test invalid multi-tenant key (system ID longer than 14 characters)
+    try std.testing.expectError(error.InvalidTraceStateKey, trace_state.insert(allocator, "vendor@abcdefghijklmno", "value"));
+
+    // Test invalid multi-tenant key (system ID starts with a digit)
+    try std.testing.expectError(error.InvalidTraceStateKey, trace_state.insert(allocator, "vendor@1system", "value"));
+
+    // Test invalid multi-tenant key (tenant ID longer than 241 characters)
+    var long_tenant_buf: [244]u8 = undefined;
+    @memset(long_tenant_buf[0..242], 'a');
+    long_tenant_buf[242] = '@';
+    long_tenant_buf[243] = 'a';
+    try std.testing.expectError(error.InvalidTraceStateKey, trace_state.insert(allocator, &long_tenant_buf, "value"));
+
+    // Test valid simple key (with every allowed non-alphanumeric character)
+    var simple = try trace_state.insert(allocator, "key_1-*/x", "value");
+    simple.deinit();
+
+    // Test valid multi-tenant key (tenant ID may start with a digit)
+    var multi_tenant = try trace_state.insert(allocator, "1tenant@system", "value");
+    multi_tenant.deinit();
+
+    // Test valid multi-tenant key (system ID of exactly 14 characters)
+    var max_system = try trace_state.insert(allocator, "vendor@abcdefghijklmn", "value");
+    max_system.deinit();
+
+    // Test valid multi-tenant key (tenant ID of exactly 241 characters)
+    var max_tenant_buf: [243]u8 = undefined;
+    @memset(max_tenant_buf[0..241], 'a');
+    max_tenant_buf[241] = '@';
+    max_tenant_buf[242] = 'a';
+    var max_tenant = try trace_state.insert(allocator, &max_tenant_buf, "value");
+    max_tenant.deinit();
+
+    // Test valid simple key (exactly 256 characters)
+    var max_simple_buf: [256]u8 = undefined;
+    @memset(&max_simple_buf, 'a');
+    var max_simple = try trace_state.insert(allocator, &max_simple_buf, "value");
+    max_simple.deinit();
+
+    // Test valid value (space in the middle is allowed, only a trailing space is rejected)
+    var spaced_value = try trace_state.insert(allocator, "key", "va lue");
+    spaced_value.deinit();
 }
 
 /// Assert that a TraceState holds exactly the given key/value pairs, in order.

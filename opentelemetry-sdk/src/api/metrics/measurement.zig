@@ -63,8 +63,7 @@ pub fn DataPoint(comptime T: type) type {
             }
             if (self.attributes) |attributes| {
                 if (self.attributes_owned) for (attributes) |attr| {
-                    allocator.free(attr.key);
-                    if (attr.value == .string) allocator.free(attr.value.string);
+                    attr.deinit(allocator);
                 };
                 allocator.free(attributes);
             }
@@ -306,10 +305,18 @@ test "MeasurementsData.dedupByAttributes" {
     defer allocator.free(mes.int);
     defer for (mes.int) |*point| point.deinit(allocator);
 
+    // Result order follows hash-map iteration, so assert independently of it.
     try std.testing.expectEqual(3, mes.int.len);
-    try std.testing.expectEqual(2, mes.int[0].value);
-    try std.testing.expectEqual(4, mes.int[1].value);
-    try std.testing.expectEqual(3, mes.int[2].value);
+    var seen_2 = false;
+    var seen_3 = false;
+    var seen_4 = false;
+    for (mes.int) |point| switch (point.value) {
+        2 => seen_2 = true,
+        3 => seen_3 = true,
+        4 => seen_4 = true,
+        else => return error.UnexpectedValue,
+    };
+    try std.testing.expect(seen_2 and seen_3 and seen_4);
 }
 
 /// A set of data points with a series of metadata coming from the meter and the instrument.

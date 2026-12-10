@@ -31,6 +31,7 @@ const semconv = @import("opentelemetry-semconv");
 const pbcommon = @import("opentelemetry-proto").common_v1;
 const pbresource = @import("opentelemetry-proto").resource_v1;
 const pbmetrics = @import("opentelemetry-proto").metrics_v1;
+const otlp_attr = @import("../../otlp_attributes.zig");
 const pbcollector_metrics = @import("opentelemetry-proto").collector_metrics_v1;
 
 const MetricExporter = @import("../exporter.zig").MetricExporter;
@@ -198,19 +199,9 @@ pub fn toProtobufMetric(
 }
 
 fn attributeToProtobuf(allocator: std.mem.Allocator, attribute: Attribute) !pbcommon.KeyValue {
-    const key = try allocator.dupe(u8, attribute.key);
-    errdefer allocator.free(key);
-    return pbcommon.KeyValue{
-        .key = key,
-        .value = switch (attribute.value) {
-            .bool => pbcommon.AnyValue{ .value = .{ .bool_value = attribute.value.bool } },
-            .string => pbcommon.AnyValue{ .value = .{ .string_value = try allocator.dupe(u8, attribute.value.string) } },
-            .int => pbcommon.AnyValue{ .value = .{ .int_value = attribute.value.int } },
-            .double => pbcommon.AnyValue{ .value = .{ .double_value = attribute.value.double } },
-            .baggage => unreachable, // Baggage is not a regular attribute
-            // TODO include nested Attribute values
-        },
-    };
+    // The metrics exporter owns its proto copies and releases them through the
+    // generated protobuf `deinit`, so key and scalar payloads are duplicated.
+    return otlp_attr.keyValue(allocator, attribute.key, attribute.value, true);
 }
 
 fn resourceToProtobuf(allocator: std.mem.Allocator, resource: ?[]const Attribute) !std.ArrayList(pbcommon.KeyValue) {

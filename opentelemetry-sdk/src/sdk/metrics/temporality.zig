@@ -119,8 +119,7 @@ fn copyKeyAttributes(allocator: std.mem.Allocator, attributes: ?[]Attribute) !?[
 fn freeKeyAttributes(allocator: std.mem.Allocator, key: ScopedDataPoint) void {
     if (key.datapoint_attributes) |attrs| {
         if (key.attributes_owned) for (attrs) |attr| {
-            allocator.free(attr.key);
-            if (attr.value == .string) allocator.free(attr.value.string);
+            attr.deinit(allocator);
         };
         allocator.free(attrs);
     }

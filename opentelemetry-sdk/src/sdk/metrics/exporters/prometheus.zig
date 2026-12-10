@@ -407,11 +407,20 @@ pub const PrometheusFormatter = struct {
 
     fn attributeValueToString(self: Self, value: AttributeValue) ![]const u8 {
         return switch (value) {
+            .empty => try self.allocator.dupe(u8, ""),
             .string => |s| try self.allocator.dupe(u8, s),
+            // Bytes are not guaranteed valid UTF-8; Base64-encode them so the label
+            // stays valid exposition text.
+            .bytes => |b| blk: {
+                const encoder = std.base64.standard.Encoder;
+                const out = try self.allocator.alloc(u8, encoder.calcSize(b.len));
+                break :blk encoder.encode(out, b);
+            },
             .bool => |b| if (b) try self.allocator.dupe(u8, "true") else try self.allocator.dupe(u8, "false"),
             .int => |i| try self.allocator.print("{d}", .{i}),
             .double => |d| try self.allocator.print("{d}", .{d}),
-            .baggage => try self.allocator.dupe(u8, "<baggage>"),
+            // Composite values have no scalar form: JSON-encode them for the label.
+            .array, .map, .primitive_array => try self.allocator.print("{f}", .{std.json.fmt(value, .{})}),
         };
     }
 };

@@ -157,11 +157,13 @@ fn writeAttributes(writer: *std.Io.Writer, attributes: []const sdk.attributes.At
     for (attributes) |attribute| {
         try writer.print(" {s}=", .{attribute.key});
         switch (attribute.value) {
+            .empty => try writer.writeAll("null"),
             .string => |value| try writer.print("\"{s}\"", .{value}),
+            .bytes => |value| try writer.print("\"{s}\"", .{value}),
             .bool => |value| try writer.print("{}", .{value}),
             .int => |value| try writer.print("{d}", .{value}),
             .double => |value| try writer.print("{d}", .{value}),
-            .baggage => try writer.writeAll("<baggage>"),
+            .array, .map, .primitive_array => try writer.print("{f}", .{std.json.fmt(attribute.value, .{})}),
         }
     }
 }

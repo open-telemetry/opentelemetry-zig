@@ -100,8 +100,7 @@ pub const Exemplar = struct {
 };
 
 fn freeAttribute(allocator: std.mem.Allocator, attr: Attribute) void {
-    allocator.free(attr.key);
-    if (attr.value == .string) allocator.free(attr.value.string);
+    attr.deinit(allocator);
 }
 
 fn containsKey(attributes: []const Attribute, key: []const u8) bool {
@@ -468,14 +467,7 @@ const AttributeSetContext = struct {
         for (attributes orelse &.{}) |attr| {
             var h = std.hash.Wyhash.init(0);
             h.update(attr.key);
-            std.hash.autoHash(&h, std.meta.activeTag(attr.value));
-            switch (attr.value) {
-                .string => |value| h.update(value),
-                .int => |value| std.hash.autoHash(&h, value),
-                .bool => |value| std.hash.autoHash(&h, value),
-                .double => |value| std.hash.autoHash(&h, @as(u64, @bitCast(if (value == 0) @as(f64, 0) else value))),
-                .baggage => h.update("baggage"),
-            }
+            attr.value.hash(&h);
             result +%= h.final();
         }
         return result;
@@ -487,14 +479,7 @@ const AttributeSetContext = struct {
         for (left) |attr| {
             var found = false;
             for (right) |other| {
-                if (!std.mem.eql(u8, attr.key, other.key) or std.meta.activeTag(attr.value) != std.meta.activeTag(other.value)) continue;
-                const same_value = switch (attr.value) {
-                    .string => |value| std.mem.eql(u8, value, other.value.string),
-                    .double => |value| value == other.value.double or
-                        @as(u64, @bitCast(value)) == @as(u64, @bitCast(other.value.double)),
-                    else => std.meta.eql(attr.value, other.value),
-                };
-                if (same_value) {
+                if (std.mem.eql(u8, attr.key, other.key) and attr.value.eql(other.value)) {
                     found = true;
                     break;
                 }

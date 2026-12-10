@@ -9,6 +9,7 @@
 /// ```
 pub const Context = @import("context/context.zig").Context;
 pub const ContextKey = @import("context/context.zig").ContextKey;
+pub const ContextValue = @import("context/context.zig").ContextValue;
 pub const createKey = @import("context/context.zig").createKey;
 pub const Key = @import("context/context.zig").Key;
 pub const getCurrentContext = @import("context/context.zig").getCurrentContext;

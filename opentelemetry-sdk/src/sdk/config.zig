@@ -317,31 +317,24 @@ pub fn set(cfg: *Configuration) void {
     Instance.store(cfg, .release);
 }
 
-/// Options for `initWithOptions` that do not come from the environment.
-pub const Options = struct {
-    /// Service name to use when neither OTEL_SERVICE_NAME nor a service.name entry in
-    /// OTEL_RESOURCE_ATTRIBUTES sets one. Replaces `unknown_service:<executable>`.
-    default_service_name: ?[]const u8 = null,
-};
-
 /// Initialize configuration from the supplied environment map.
 /// Caller owns the returned Configuration instance and must call deinit() when done.
 pub fn init(allocator: std.mem.Allocator, io: std.Io, env_map: *const EnvMap) !*Configuration {
-    return initWithOptions(allocator, io, env_map, .{});
+    return initWithDefaultServiceName(allocator, io, env_map, null);
 }
 
-/// Like `init`, with settings the application provides in code.
-/// Values from the environment still take precedence over the ones in `options`.
+/// Like `init`, with a service name the application provides in code.
+/// `default_service_name` replaces `unknown_service:<executable>` when neither
+/// OTEL_SERVICE_NAME nor a service.name entry in OTEL_RESOURCE_ATTRIBUTES sets one.
 /// Caller owns the returned Configuration instance and must call deinit() when done.
-pub fn initWithOptions(allocator: std.mem.Allocator, io: std.Io, env_map: *const EnvMap, options: Options) !*Configuration {
+pub fn initWithDefaultServiceName(allocator: std.mem.Allocator, io: std.Io, env_map: *const EnvMap, default_service_name: ?[]const u8) !*Configuration {
     const cfg = try allocator.create(Configuration);
-    errdefer allocator.destroy(cfg);
 
     cfg.* = Configuration{
         .allocator = allocator,
         .sdk_disabled = parseBool(env_map, "OTEL_SDK_DISABLED") orelse false,
         .resource_detectors = parseResourceDetectors(env_map),
-        .service_name = try resolveServiceName(allocator, io, env_map, options.default_service_name),
+        .service_name = try resolveServiceName(allocator, io, env_map, default_service_name),
         .resource_attributes = if (env_map.get("OTEL_RESOURCE_ATTRIBUTES")) |s|
             try allocator.dupe(u8, s)
         else
@@ -930,7 +923,7 @@ test "Configuration default_service_name replaces unknown_service" {
     var env_map = EnvMap.init(allocator);
     defer env_map.deinit();
 
-    const config = try Configuration.initWithOptions(allocator, std.testing.io, &env_map, .{ .default_service_name = "my-service" });
+    const config = try Configuration.initWithDefaultServiceName(allocator, std.testing.io, &env_map, "my-service");
     defer config.deinit();
 
     try std.testing.expectEqualStrings("my-service", config.service_name.?);
@@ -938,19 +931,17 @@ test "Configuration default_service_name replaces unknown_service" {
 
 test "Configuration default_service_name loses to the environment" {
     const allocator = std.testing.allocator;
-    const options: Options = .{ .default_service_name = "my-service" };
-
     var named = EnvMap.init(allocator);
     defer named.deinit();
     try named.put("OTEL_SERVICE_NAME", "from-env");
-    const from_service_name = try Configuration.initWithOptions(allocator, std.testing.io, &named, options);
+    const from_service_name = try Configuration.initWithDefaultServiceName(allocator, std.testing.io, &named, "my-service");
     defer from_service_name.deinit();
     try std.testing.expectEqualStrings("from-env", from_service_name.service_name.?);
 
     var attributes = EnvMap.init(allocator);
     defer attributes.deinit();
     try attributes.put("OTEL_RESOURCE_ATTRIBUTES", "service.name=checkout");
-    const from_attributes = try Configuration.initWithOptions(allocator, std.testing.io, &attributes, options);
+    const from_attributes = try Configuration.initWithDefaultServiceName(allocator, std.testing.io, &attributes, "my-service");
     defer from_attributes.deinit();
     try std.testing.expectEqualStrings("checkout", from_attributes.service_name.?);
 }
@@ -961,7 +952,7 @@ test "Configuration default_service_name applies when OTEL_RESOURCE_ATTRIBUTES i
     defer env_map.deinit();
     try env_map.put("OTEL_RESOURCE_ATTRIBUTES", "service.name=checkout,invalid_token");
 
-    const config = try Configuration.initWithOptions(allocator, std.testing.io, &env_map, .{ .default_service_name = "my-service" });
+    const config = try Configuration.initWithDefaultServiceName(allocator, std.testing.io, &env_map, "my-service");
     defer config.deinit();
 
     try std.testing.expectEqualStrings("my-service", config.service_name.?);

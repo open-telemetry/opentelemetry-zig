@@ -93,15 +93,25 @@ pub fn buildFromConfig(allocator: std.mem.Allocator, config: *const Configuratio
     }
 
     // Same as above, for the detected attributes.
+    try appendDetectedAttributes(allocator, config.resource_detectors, &attributes);
+
+    return try attributes.toOwnedSlice(allocator);
+}
+
+/// Append detected attributes for all enabled detectors in `detectors` whose keys are not
+/// already present in `attributes`.
+pub fn appendDetectedAttributes(
+    allocator: std.mem.Allocator,
+    detectors: ResourceDetectors,
+    attributes: *std.ArrayList(Attribute),
+) !void {
     try attributes.ensureUnusedCapacity(allocator, detected_attributes.len);
     const configured = attributes.items.len;
     for (detected_attributes) |line| {
-        if (line.tags.intersectWith(config.resource_detectors).count() == 0) continue;
+        if (line.tags.intersectWith(detectors).count() == 0) continue;
         if (containsAttributeKey(attributes.items[0..configured], line.attribute.key)) continue;
         attributes.appendAssumeCapacity(try Attribute.dupe(allocator, line.attribute));
     }
-
-    return try attributes.toOwnedSlice(allocator);
 }
 
 /// Parse resource attributes from comma-separated key=value pairs
@@ -109,7 +119,7 @@ pub fn buildFromConfig(allocator: std.mem.Allocator, config: *const Configuratio
 /// Keys and values are percent-decoded according to RFC 3986.
 /// If skip_service_name is true, service.name entries will be skipped (OTEL_SERVICE_NAME takes precedence)
 /// A malformed value adds nothing, see `validResourceAttributes`.
-fn parseResourceAttributes(
+pub fn parseResourceAttributes(
     allocator: std.mem.Allocator,
     attrs_str: []const u8,
     attributes: *std.ArrayList(Attribute),
@@ -174,7 +184,7 @@ pub fn freeResource(allocator: std.mem.Allocator, resource: []const Attribute) v
     allocator.free(resource);
 }
 
-fn containsAttributeKey(slice: []const Attribute, key: []const u8) bool {
+pub fn containsAttributeKey(slice: []const Attribute, key: []const u8) bool {
     for (slice) |attr| {
         if (std.mem.eql(u8, attr.key, key)) return true;
     }

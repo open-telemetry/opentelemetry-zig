@@ -54,6 +54,14 @@ pub const TracerProvider = struct {
     resource: ?[]const Attribute,
     io: std.Io,
 
+    pub const InitOptions = struct {
+        id_generator: IDGenerator,
+        resource: ?[]const Attribute = null,
+        sampler: Sampler = Sampler.default(),
+        sdk_disabled: bool = false,
+        config: ?*const Configuration = null,
+    };
+
     pub fn init(allocator: std.mem.Allocator, io: std.Io, id_generator: IDGenerator, resource: ?[]const Attribute) !*Self {
         // Access global configuration (transparent to user)
         const cfg = Configuration.get();
@@ -71,28 +79,58 @@ pub const TracerProvider = struct {
         } else null;
         errdefer if (merged_resource) |r| resource_attributes.freeResource(allocator, r);
 
+        return try initWithOwnedResource(allocator, io, .{
+            .id_generator = id_generator,
+            .resource = merged_resource,
+            .sampler = if (cfg) |c| c.trace_config.sampler else Sampler.default(),
+            .sdk_disabled = sdk_disabled,
+            .config = cfg,
+        });
+    }
+
+    /// Initialize a TracerProvider with explicit options without consulting the global
+    /// `Configuration` singleton. Callers retain ownership of `options.resource`.
+    pub fn initWithOptions(allocator: std.mem.Allocator, io: std.Io, options: InitOptions) !*Self {
+        const owned_resource = if (!options.sdk_disabled) blk: {
+            if (options.resource) |res| {
+                break :blk try resource_attributes.mergeResources(allocator, res, &.{});
+            }
+            break :blk null;
+        } else null;
+        errdefer if (owned_resource) |r| resource_attributes.freeResource(allocator, r);
+
+        return try initWithOwnedResource(allocator, io, .{
+            .id_generator = options.id_generator,
+            .resource = owned_resource,
+            .sampler = options.sampler,
+            .sdk_disabled = options.sdk_disabled,
+            .config = options.config,
+        });
+    }
+
+    fn initWithOwnedResource(allocator: std.mem.Allocator, io: std.Io, options: InitOptions) !*Self {
         const self = try allocator.create(Self);
 
         self.* = Self{
             .allocator = allocator,
             .tracers = .empty,
             .processors = std.ArrayList(SpanProcessor).empty,
-            .id_generator = id_generator,
-            .sampler = if (cfg) |c| c.trace_config.sampler else Sampler.default(),
+            .id_generator = options.id_generator,
+            .sampler = options.sampler,
             .mutex = std.Io.Mutex.init,
             .is_shutdown = std.atomic.Value(bool).init(false),
             .tracer_provider = TracerProviderAPI{
                 .getTracerFn = getTracerImpl,
                 .shutdownFn = shutdownImpl,
             },
-            .sdk_disabled = sdk_disabled,
-            .config = cfg,
-            .resource = merged_resource,
+            .sdk_disabled = options.sdk_disabled,
+            .config = options.config,
+            .resource = options.resource,
             .io = io,
         };
 
-        if (sdk_disabled) {
-            std.log.info("TracerProvider: SDK disabled via OTEL_SDK_DISABLED", .{});
+        if (options.sdk_disabled) {
+            std.log.info("TracerProvider: SDK disabled via configuration", .{});
         }
 
         return self;

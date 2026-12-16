@@ -4,6 +4,7 @@ test {
     _ = @import("sdk/metrics.zig");
     _ = @import("sdk/logs.zig");
     _ = @import("sdk/config.zig");
+    _ = @import("sdk/declarative_config.zig");
     _ = @import("sdk/resource.zig");
     _ = @import("sdk/propagation.zig");
     _ = @import("sdk/key_value_sequence_iterator.zig");
@@ -27,6 +28,7 @@ pub const trace = @import("sdk/trace.zig");
 pub const metrics = @import("sdk/metrics.zig");
 pub const logs = @import("sdk/logs.zig");
 pub const config = @import("sdk/config.zig");
+pub const declarative_config = @import("sdk/declarative_config.zig");
 pub const resource = @import("sdk/resource.zig");
 pub const propagation = @import("sdk/propagation.zig");
 

@@ -16,9 +16,7 @@ pub const AsyncInstrument = @This();
 pub const MetricObserveError = error{
     /// The callback failed to observe the measurements.
     CallbackExecutionFailed,
-    /// The callback returned a collection of data points whose type is not supported by the instrument.
-    UnsupportedDataPointTypeReturnedByCallback,
-    /// Two separate callbacks returned distinct collection of data points with different types.
+    /// Both integer and floating-point values were observed for the same instrument.
     NonUniformMeasurementsDataType,
 } || std.mem.Allocator.Error;
 
@@ -45,40 +43,80 @@ pub const ObservedContext = struct {
 };
 
 test ObservedContext {
-    const test_alloc = std.testing.allocator;
-    const gauges = struct {
-        sensor_1: i64,
-        sensor_2: i64,
-    };
-    const observer = struct {
-        data: gauges,
-
-        fn observe(ctx: ObservedContext, allocator: std.mem.Allocator) MetricObserveError!MeasurementsData {
-            const g = ctx.into(gauges);
-
-            const temperatures = try allocator.alloc(DataPoint(i64), 2);
-            temperatures[0] = try DataPoint(i64).new(allocator, g.?.sensor_1, .{ "sensorID", @as(u64, 0) });
-            temperatures[1] = try DataPoint(i64).new(allocator, g.?.sensor_2, .{ "sensorID", @as(u64, 1) });
-            return .{ .int = temperatures };
-        }
-    };
-
-    var observation = gauges{ .sensor_1 = 42, .sensor_2 = -100 };
-
-    const data = try observer.observe(
-        ObservedContext.from(&observation),
-        test_alloc,
-    );
-    defer {
-        for (data.int) |*dp| dp.deinit(test_alloc);
-        test_alloc.free(data.int);
-    }
+    var reading: i64 = 42;
+    try std.testing.expectEqual(&reading, ObservedContext.from(&reading).into(i64).?);
+    try std.testing.expectEqual(null, (ObservedContext{}).into(i64));
 }
 
-/// Defines the callback that can be used to observe measurements in Asynchronous Instruments.
+/// Receives the values that a callback observes for an asynchronous instrument.
+/// It is only valid for the duration of the callback it is passed to.
+pub const Observer = struct {
+    allocator: std.mem.Allocator,
+    int: std.ArrayList(DataPoint(i64)) = .empty,
+    double: std.ArrayList(DataPoint(f64)) = .empty,
+
+    /// Records one measurement. `value` is an integer or a float, and all the
+    /// values observed for an instrument must be of the same one of the two.
+    /// `attributes` is a tuple of key/value pairs, as in `Counter.add`.
+    /// Attribute keys and string values are copied.
+    pub fn observe(self: *Observer, value: anytype, attributes: anytype) MetricObserveError!void {
+        switch (@typeInfo(@TypeOf(value))) {
+            .int, .comptime_int => {
+                if (self.double.items.len > 0) return MetricObserveError.NonUniformMeasurementsDataType;
+                try self.append(i64, &self.int, value, attributes);
+            },
+            .float, .comptime_float => {
+                if (self.int.items.len > 0) return MetricObserveError.NonUniformMeasurementsDataType;
+                try self.append(f64, &self.double, value, attributes);
+            },
+            else => @compileError("Observed values must be integers or floats, found " ++ @typeName(@TypeOf(value))),
+        }
+    }
+
+    fn append(self: *Observer, comptime T: type, list: *std.ArrayList(DataPoint(T)), value: T, attributes: anytype) !void {
+        var point = try DataPoint(T).new(self.allocator, value, attributes);
+        errdefer point.deinit(self.allocator);
+        try point.ownAttributes(self.allocator);
+        try list.append(self.allocator, point);
+    }
+
+    fn len(self: Observer) usize {
+        return self.int.items.len + self.double.items.len;
+    }
+
+    /// Captures exemplars for the points observed since `start`. A callback
+    /// observes all its values at one logical instant.
+    fn captureExemplars(self: *Observer, start: usize, io: std.Io, filter: ExemplarFilter) !void {
+        var observed_at: ?u64 = null;
+        inline for (.{ self.int.items, self.double.items }) |points| {
+            for (points[@min(start, points.len)..]) |*point| {
+                try point.captureExemplar(self.allocator, io, filter);
+                if (point.exemplar_candidate) |*sample| {
+                    if (observed_at == null) observed_at = sample.time_ns;
+                    sample.time_ns = observed_at.?;
+                }
+            }
+        }
+    }
+
+    /// Moves the observed points out. The caller owns the returned data.
+    fn toOwnedData(self: *Observer) !MeasurementsData {
+        if (self.double.items.len > 0) return .{ .double = try self.double.toOwnedSlice(self.allocator) };
+        return .{ .int = try self.int.toOwnedSlice(self.allocator) };
+    }
+
+    fn deinit(self: *Observer) void {
+        inline for (.{ &self.int, &self.double }) |list| {
+            for (list.items) |*point| point.deinit(self.allocator);
+            list.deinit(self.allocator);
+        }
+    }
+};
+
+/// Defines the callback that observes the measurements of an Asynchronous Instrument.
 /// The "context" parameter is used to pass any additional data needed for the observation.
-/// Callers are expected to free up the memory for the returned MeasurementsData.
-pub const ObserveMeasures = *const fn (context: ObservedContext, allocator: std.mem.Allocator) MetricObserveError!MeasurementsData;
+/// The callback reports each value by calling `observer.observe`.
+pub const ObserveMeasures = *const fn (context: ObservedContext, observer: *Observer) MetricObserveError!void;
 
 /// Returns an instance of an asynchronous instrument by Kind.
 /// The type parameter determines the type of the counter: unsigned integers produce an instrument of Kind .ObservableCounter,
@@ -117,10 +155,10 @@ pub fn ObservableInstrument(K: Kind) type {
                 }
 
                 /// Attaches a callback to the instrument.
-                /// Of separate callbacks produce data points with equal attributes, only the last
-                /// observation is kept, using the order of registration.
-                /// All callbacks are expected to return a MeasurementsData with consistent type.
-                /// If different callbacks return different types, an error is returned when observing them.
+                /// If separate callbacks observe equal attributes, only the last observation
+                /// is kept, using the order of registration.
+                /// All callbacks of an instrument must observe the same type of value,
+                /// integer or floating-point.
                 pub fn registerCallback(self: *Self, callback: ObserveMeasures) !void {
                     self.lock.lockUncancelable(self.io);
                     defer self.lock.unlock(self.io);
@@ -148,56 +186,29 @@ pub fn ObservableInstrument(K: Kind) type {
                     self.lock.lockUncancelable(self.io);
                     defer self.lock.unlock(self.io);
 
-                    if (self.callbacks.items.len > 0) {
-                        const c = self.callbacks.items;
-                        if (c.len == 0) return null;
-                        const m = try allocator.alloc(MeasurementsData, c.len);
-                        var initialized: usize = 0;
-                        defer {
-                            for (m[0..initialized]) |*data| data.deinit(allocator);
-                            allocator.free(m);
-                        }
-                        for (c, 0..) |callback, idx| {
-                            var result = try callback(self.context, allocator);
-                            errdefer result.deinit(allocator);
-                            if (idx > 0 and std.meta.activeTag(result) != std.meta.activeTag(m[0]))
-                                return MetricObserveError.NonUniformMeasurementsDataType;
-                            switch (result) {
-                                inline .int, .double => |points| {
-                                    // A callback observes all its values at one logical instant.
-                                    var observed_at: ?u64 = null;
-                                    for (points) |*point| {
-                                        try point.captureExemplar(allocator, self.io, self.exemplar_filter);
-                                        if (point.exemplar_candidate) |*sample| {
-                                            if (observed_at == null) observed_at = sample.time_ns;
-                                            sample.time_ns = observed_at.?;
-                                        }
-                                    }
-                                },
-                                else => return MetricObserveError.UnsupportedDataPointTypeReturnedByCallback,
-                            }
-                            m[idx] = result;
-                            initialized += 1;
-                        }
-                        var uniqueData = m[0];
-                        m[0] = .{ .int = &.{} };
-                        errdefer uniqueData.deinit(allocator);
-                        for (m[1..]) |*data| {
-                            try uniqueData.join(data.*, allocator);
-                            data.* = .{ .int = &.{} };
-                        }
-                        try uniqueData.dedupByAttributes(allocator);
-                        // Observation and its collection cut share the same lock.
-                        const collection_time: u64 = @intCast(std.Io.Clock.real.now(self.io).nanoseconds);
-                        switch (uniqueData) {
-                            inline else => |points| for (points) |*point| {
-                                point.timestamps = .{ .start_time_ns = self.collection_start_ns, .time_ns = collection_time };
-                            },
-                        }
-                        self.collection_start_ns = collection_time;
-                        return uniqueData;
+                    // No callbacks registered, nothing to observe.
+                    if (self.callbacks.items.len == 0) return null;
+
+                    var observer: Observer = .{ .allocator = allocator };
+                    defer observer.deinit();
+                    for (self.callbacks.items) |callback| {
+                        const start = observer.len();
+                        try callback(self.context, &observer);
+                        try observer.captureExemplars(start, self.io, self.exemplar_filter);
                     }
-                    return null; // No callbacks registered, nothing to observe.
+
+                    var uniqueData = try observer.toOwnedData();
+                    errdefer uniqueData.deinit(allocator);
+                    try uniqueData.dedupByAttributes(allocator);
+                    // Observation and its collection cut share the same lock.
+                    const collection_time: u64 = @intCast(std.Io.Clock.real.now(self.io).nanoseconds);
+                    switch (uniqueData) {
+                        inline else => |points| for (points) |*point| {
+                            point.timestamps = .{ .start_time_ns = self.collection_start_ns, .time_ns = collection_time };
+                        },
+                    }
+                    self.collection_start_ns = collection_time;
+                    return uniqueData;
                 }
 
                 /// Observes the instrument and returns the measurements collected by the callbacks.
@@ -212,10 +223,8 @@ pub fn ObservableInstrument(K: Kind) type {
     }
 }
 
-fn testCallback(_: ObservedContext, allocator: std.mem.Allocator) MetricObserveError!MeasurementsData {
-    const data = try allocator.alloc(DataPoint(i64), 1);
-    data[0] = try DataPoint(i64).new(allocator, 42, .{});
-    return .{ .int = data };
+fn testCallback(_: ObservedContext, observer: *Observer) MetricObserveError!void {
+    try observer.observe(42, .{});
 }
 
 test ObservableInstrument {
@@ -249,10 +258,8 @@ test "observable instrument with multiple callbacks" {
     try std.testing.expect(instrument.callbacks.items[1] == anotherCallback);
 }
 
-fn testCallbackWithAttrs(_: ObservedContext, allocator: std.mem.Allocator) MetricObserveError!MeasurementsData {
-    const data = try allocator.alloc(DataPoint(f64), 1);
-    data[0] = try DataPoint(f64).new(allocator, 3.14, .{ "pi", true });
-    return .{ .double = data };
+fn testCallbackWithAttrs(_: ObservedContext, observer: *Observer) MetricObserveError!void {
+    try observer.observe(3.14, .{ "pi", true });
 }
 
 test "observable instrument collects data" {
@@ -329,15 +336,10 @@ test "observable instrument e2e measurements with context" {
             _ = self.counter.fetchAdd(1, .acq_rel);
         }
 
-        fn testCallbackWithRequest(ctx: ObservedContext, alloc: std.mem.Allocator) MetricObserveError!MeasurementsData {
-            const req = ctx.into(Self);
-            if (req) |r| {
-                r.incr();
-                const data = try alloc.alloc(DataPoint(i64), 1);
-                data[0] = try DataPoint(i64).new(alloc, r.counter.load(.monotonic), .{ "user", r.user });
-                return .{ .int = data };
-            }
-            return MetricObserveError.CallbackExecutionFailed;
+        fn testCallbackWithRequest(ctx: ObservedContext, observer: *Observer) MetricObserveError!void {
+            const r = ctx.into(Self) orelse return MetricObserveError.CallbackExecutionFailed;
+            r.incr();
+            try observer.observe(r.counter.load(.monotonic), .{ "user", r.user });
         }
     };
 
@@ -487,13 +489,9 @@ fn exemplarObservableAllocationFailure(allocator: std.mem.Allocator) !void {
     for (data.int) |point| try std.testing.expect(point.exemplar_candidate != null);
 }
 
-fn exemplarCallback(_: ObservedContext, allocator: std.mem.Allocator) MetricObserveError!MeasurementsData {
-    const points = try allocator.alloc(DataPoint(i64), 2);
-    errdefer allocator.free(points);
-    points[0] = try DataPoint(i64).new(allocator, 7, .{ "sensor", @as([]const u8, "one") });
-    errdefer points[0].deinit(allocator);
-    points[1] = try DataPoint(i64).new(allocator, 9, .{ "sensor", @as([]const u8, "two") });
-    return .{ .int = points };
+fn exemplarCallback(_: ObservedContext, observer: *Observer) MetricObserveError!void {
+    try observer.observe(7, .{ "sensor", @as([]const u8, "one") });
+    try observer.observe(9, .{ "sensor", @as([]const u8, "two") });
 }
 
 test "exemplar observable collection timestamps precede the next observation" {
@@ -516,4 +514,59 @@ test "exemplar observable collection timestamps precede the next observation" {
         }
         for (second.int) |point| try std.testing.expect(end <= point.exemplar_candidate.?.time_ns);
     }
+}
+
+test "observer copies attribute strings that do not outlive the callback" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var instrument = ObservableInstrument(.ObservableGauge).init(allocator, io, null);
+    defer instrument.deinit();
+
+    try instrument.registerCallback(struct {
+        fn observe(_: ObservedContext, observer: *Observer) MetricObserveError!void {
+            var room = [_]u8{ 'h', 'a', 'l', 'l' };
+            try observer.observe(1, .{ "room", @as([]const u8, &room) });
+            @memcpy(&room, "gone");
+        }
+    }.observe);
+
+    var data = try instrument.measurementsData(allocator);
+    defer data.deinit(allocator);
+    try std.testing.expectEqualStrings("hall", data.int[0].attributes.?[0].value.string);
+}
+
+test "observer rejects a mix of integer and floating-point values" {
+    var observer: Observer = .{ .allocator = std.testing.allocator };
+    defer observer.deinit();
+
+    try observer.observe(1, .{});
+    try std.testing.expectError(MetricObserveError.NonUniformMeasurementsDataType, observer.observe(1.5, .{}));
+}
+
+test "observable instrument whose callbacks observe nothing returns no data points" {
+    const allocator = std.testing.allocator;
+    var instrument = ObservableInstrument(.ObservableGauge).init(allocator, std.testing.io, null);
+    defer instrument.deinit();
+
+    try instrument.registerCallback(struct {
+        fn observe(_: ObservedContext, _: *Observer) MetricObserveError!void {}
+    }.observe);
+
+    var data = try instrument.measurementsData(allocator);
+    defer data.deinit(allocator);
+    try std.testing.expect(data.isEmpty());
+}
+
+fn observeTwice(allocator: std.mem.Allocator) !void {
+    var instrument = ObservableInstrument(.ObservableGauge).init(allocator, std.testing.io, null);
+    defer instrument.deinit();
+    try instrument.registerCallback(testCallbackWithAttrs);
+    try instrument.registerCallback(testCallbackWithAttrs);
+
+    var data = try instrument.measurementsData(allocator);
+    data.deinit(allocator);
+}
+
+test "observable instrument does not leak when allocation fails" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, observeTwice, .{});
 }

@@ -10,13 +10,11 @@ pub const Counter = @import("../api/metrics/instrument.zig").Counter;
 pub const UpDownCounter = @import("../api/metrics/instrument.zig").Counter;
 pub const Histogram = @import("../api/metrics/instrument.zig").Histogram;
 pub const Gauge = @import("../api/metrics/instrument.zig").Gauge;
-pub const Meter = @import("../api/metrics/meter.zig").Meter;
 pub const ObservableInstrument = @import("../api/metrics/async_instrument.zig").ObservableInstrument;
+pub const Observer = @import("../api/metrics/async_instrument.zig").Observer;
 pub const ObservedContext = @import("../api/metrics/async_instrument.zig").ObservedContext;
 pub const ObserveMeasures = @import("../api/metrics/async_instrument.zig").ObserveMeasures;
 pub const MetricObserveError = @import("../api/metrics/async_instrument.zig").MetricObserveError;
-pub const MeasurementsData = @import("../api/metrics/measurement.zig").MeasurementsData;
-pub const DataPoint = @import("../api/metrics/measurement.zig").DataPoint;
 pub const View = @import("metrics/view.zig");
 
 pub const InMemoryExporter = @import("metrics/exporters/in_memory.zig").InMemoryExporter;

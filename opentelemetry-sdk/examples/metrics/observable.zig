@@ -9,13 +9,10 @@ var observed_temperature: f64 = 21.5;
 // The callback type and its parameter and return types are all reachable from `sdk.metrics`.
 fn observeTemperature(
     context: metrics_sdk.ObservedContext,
-    allocator: std.mem.Allocator,
-) metrics_sdk.MetricObserveError!metrics_sdk.MeasurementsData {
+    observer: *metrics_sdk.Observer,
+) metrics_sdk.MetricObserveError!void {
     const reading = context.into(f64) orelse return error.CallbackExecutionFailed;
-    const points = try allocator.alloc(metrics_sdk.DataPoint(f64), 1);
-    errdefer allocator.free(points);
-    points[0] = try metrics_sdk.DataPoint(f64).new(allocator, reading.*, .{ "room", @as([]const u8, "kitchen") });
-    return .{ .double = points };
+    try observer.observe(reading.*, .{ "room", @as([]const u8, "kitchen") });
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -24,7 +21,7 @@ pub fn main(init: std.process.Init) !void {
 
     const mp = try MeterProvider.init(allocator, io, null);
     defer mp.deinit();
-    const meter: *metrics_sdk.Meter = try mp.getMeter(.{
+    const meter = try mp.getMeter(.{
         .name = "test.company.org/sample",
     });
 

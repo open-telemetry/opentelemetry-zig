@@ -143,8 +143,7 @@ pub fn SumStorage(comptime AggType: type) type {
                 null;
             defer if (owned_attrs) |attrs| {
                 for (attrs) |attr| {
-                    self.allocator.free(attr.key);
-                    if (attr.value == .string) self.allocator.free(attr.value.string);
+                    attr.deinit(self.allocator);
                 }
                 self.allocator.free(attrs);
             };
@@ -263,8 +262,7 @@ pub fn LastValueStorage(comptime AggType: type) type {
                 null;
             defer if (owned_attrs) |attrs| {
                 for (attrs) |attr| {
-                    self.allocator.free(attr.key);
-                    if (attr.value == .string) self.allocator.free(attr.value.string);
+                    attr.deinit(self.allocator);
                 }
                 self.allocator.free(attrs);
             };
@@ -620,8 +618,7 @@ pub const ExponentialState = struct {
         self.state.deinit(allocator);
         if (self.attributes) |attrs| {
             if (self.attributes_owned) for (attrs) |attr| {
-                allocator.free(attr.key);
-                if (attr.value == .string) allocator.free(attr.value.string);
+                attr.deinit(allocator);
             };
             allocator.free(attrs);
         }

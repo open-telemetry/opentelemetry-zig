@@ -67,7 +67,7 @@ fn getSpanContextKey(comptime field_name: []const u8) context.ContextKey {
 }
 
 /// Serialize a field value to AttributeValue based on its type
-fn serializeField(allocator: std.mem.Allocator, field_value: anytype) !attribute.AttributeValue {
+fn serializeField(allocator: std.mem.Allocator, field_value: anytype) !context.ContextValue {
     const T = @TypeOf(field_value);
 
     switch (T) {
@@ -110,7 +110,7 @@ fn serializeField(allocator: std.mem.Allocator, field_value: anytype) !attribute
 }
 
 /// Deserialize a field value from AttributeValue based on the expected type
-fn deserializeField(allocator: std.mem.Allocator, comptime T: type, attr_value: attribute.AttributeValue) ?T {
+fn deserializeField(allocator: std.mem.Allocator, comptime T: type, attr_value: context.ContextValue) ?T {
     switch (T) {
         TraceID => {
             if (attr_value != .string) return null;
@@ -205,7 +205,7 @@ pub fn deserializeSpanContext(ctx: context.Context) ?SpanContext {
     const span_context_info = @typeInfo(SpanContext).@"struct";
     const field_names = span_context_info.field_names;
     const field_types = span_context_info.field_types;
-    var field_values: [field_names.len]?attribute.AttributeValue = undefined;
+    var field_values: [field_names.len]?context.ContextValue = undefined;
 
     // Read all field values from context
     inline for (field_names, 0..) |name, i| {

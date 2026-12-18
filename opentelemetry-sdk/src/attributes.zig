@@ -1,5 +1,4 @@
 const std = @import("std");
-const Baggage = @import("api/baggage.zig").Baggage;
 
 // Converts a key-value pair into a pbcommon.KeyValue.
 // It only supports a subset of the possible value types available in attributes.
@@ -24,32 +23,238 @@ fn keyValue(comptime T: type) type {
     };
 }
 
+/// Hashes a double so that `+0.0` and `-0.0` hash alike, keeping the hash
+/// consistent with `eqlDouble` (which treats them as equal).
+fn hashDouble(hasher: *std.hash.Wyhash, value: f64) void {
+    const normalized: f64 = if (value == 0) 0 else value;
+    hasher.update(std.mem.asBytes(&normalized));
+}
+
+/// Equality for doubles that treats `+0.0 == -0.0` and an identical NaN bit
+/// pattern as equal, so that attribute-set keys keep their identity.
+fn eqlDouble(a: f64, b: f64) bool {
+    return a == b or @as(u64, @bitCast(a)) == @as(u64, @bitCast(b));
+}
+
+/// A homogeneous array of primitive values. Per the OpenTelemetry AnyValue
+/// specification a homogeneous array MUST NOT contain values of different types.
+pub const PrimitiveArray = union(enum) {
+    bool: []const bool,
+    string: []const []const u8,
+    int: []const i64,
+    double: []const f64,
+
+    pub fn eql(a: PrimitiveArray, b: PrimitiveArray) bool {
+        if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+        return switch (a) {
+            .bool => std.mem.eql(bool, a.bool, b.bool),
+            .int => std.mem.eql(i64, a.int, b.int),
+            .double => blk: {
+                if (a.double.len != b.double.len) break :blk false;
+                for (a.double, b.double) |x, y| if (!eqlDouble(x, y)) break :blk false;
+                break :blk true;
+            },
+            .string => blk: {
+                if (a.string.len != b.string.len) break :blk false;
+                for (a.string, b.string) |x, y| if (!std.mem.eql(u8, x, y)) break :blk false;
+                break :blk true;
+            },
+        };
+    }
+};
+
 /// Represents a value that can be stored in an Attribute.
+///
+/// Mirrors the OpenTelemetry AnyValue type: a primitive (bool, string, int,
+/// double), a byte array, a homogeneous array of primitives, a heterogeneous
+/// array of values, a string-keyed map of values, or an empty value.
+/// See https://opentelemetry.io/docs/specs/otel/common/#anyvalue
 pub const AttributeValue = union(enum) {
+    empty,
     bool: bool,
     string: []const u8,
     int: i64,
     double: f64,
-    /// Baggage is stored directly in Context (not as a regular attribute)
-    baggage: Baggage,
+    bytes: []const u8,
+    array: []const AttributeValue,
+    map: Map,
+    primitive_array: PrimitiveArray,
+
+    /// A string-keyed map of values. `std.array_hash_map.String` enforces key
+    /// uniqueness on `put`, as the specification requires.
+    pub const Map = std.array_hash_map.String(AttributeValue);
+
+    /// Recursively frees any memory owned by this value. Only call it on values
+    /// that own their payload (e.g. produced by `dupe`); borrowed values, such as
+    /// those held by spans and log records, must not be freed.
+    pub fn deinit(self: AttributeValue, allocator: std.mem.Allocator) void {
+        switch (self) {
+            .empty, .bool, .int, .double => {},
+            .string => |s| allocator.free(s),
+            .bytes => |b| allocator.free(b),
+            .array => |arr| {
+                for (arr) |elem| elem.deinit(allocator);
+                allocator.free(arr);
+            },
+            .map => |m| {
+                var map = m;
+                for (map.keys()) |k| allocator.free(k);
+                for (map.values()) |v| v.deinit(allocator);
+                map.deinit(allocator);
+            },
+            .primitive_array => |pa| switch (pa) {
+                .string => |ss| {
+                    for (ss) |s| allocator.free(s);
+                    allocator.free(ss);
+                },
+                inline .bool, .int, .double => |slice| allocator.free(slice),
+            },
+        }
+    }
+
+    /// Recursively copies this value using `allocator`. The returned value owns
+    /// its payload and must be released with `deinit`.
+    pub fn dupe(self: AttributeValue, allocator: std.mem.Allocator) std.mem.Allocator.Error!AttributeValue {
+        switch (self) {
+            .empty, .bool, .int, .double => return self,
+            .string => |s| return .{ .string = try allocator.dupe(u8, s) },
+            .bytes => |b| return .{ .bytes = try allocator.dupe(u8, b) },
+            .array => |arr| {
+                const copy = try allocator.alloc(AttributeValue, arr.len);
+                var initialized: usize = 0;
+                errdefer {
+                    for (copy[0..initialized]) |elem| elem.deinit(allocator);
+                    allocator.free(copy);
+                }
+                for (arr, 0..) |elem, i| {
+                    copy[i] = try elem.dupe(allocator);
+                    initialized += 1;
+                }
+                return .{ .array = copy };
+            },
+            .map => |m| {
+                var src = m;
+                var copy: Map = .{};
+                errdefer {
+                    for (copy.keys()) |k| allocator.free(k);
+                    for (copy.values()) |v| v.deinit(allocator);
+                    copy.deinit(allocator);
+                }
+                try copy.ensureTotalCapacity(allocator, src.count());
+                var it = src.iterator();
+                while (it.next()) |entry| {
+                    const key = try allocator.dupe(u8, entry.key_ptr.*);
+                    errdefer allocator.free(key);
+                    const val = try entry.value_ptr.*.dupe(allocator);
+                    errdefer val.deinit(allocator);
+                    try copy.put(allocator, key, val);
+                }
+                return .{ .map = copy };
+            },
+            .primitive_array => |pa| switch (pa) {
+                .bool => |s| return .{ .primitive_array = .{ .bool = try allocator.dupe(bool, s) } },
+                .int => |s| return .{ .primitive_array = .{ .int = try allocator.dupe(i64, s) } },
+                .double => |s| return .{ .primitive_array = .{ .double = try allocator.dupe(f64, s) } },
+                .string => |ss| {
+                    const copy = try allocator.alloc([]const u8, ss.len);
+                    var initialized: usize = 0;
+                    errdefer {
+                        for (copy[0..initialized]) |s| allocator.free(s);
+                        allocator.free(copy);
+                    }
+                    for (ss, 0..) |s, i| {
+                        copy[i] = try allocator.dupe(u8, s);
+                        initialized += 1;
+                    }
+                    return .{ .primitive_array = .{ .string = copy } };
+                },
+            },
+        }
+    }
+
+    /// Recursively hashes this value into `hasher`. Map entries are combined in an
+    /// order-insensitive way so that equal maps hash equally.
+    pub fn hash(self: AttributeValue, hasher: *std.hash.Wyhash) void {
+        hasher.update(&[_]u8{@backingInt(self)});
+        switch (self) {
+            .empty => {},
+            .bool => |b| hasher.update(&[_]u8{@intFromBool(b)}),
+            .string => |s| hasher.update(s),
+            .bytes => |b| hasher.update(b),
+            .int => |i| hasher.update(std.mem.asBytes(&i)),
+            .double => |d| hashDouble(hasher, d),
+            .array => |arr| for (arr) |elem| elem.hash(hasher),
+            .map => |m| {
+                var acc: u64 = 0;
+                var it = m.iterator();
+                while (it.next()) |entry| {
+                    var eh = std.hash.Wyhash.init(0);
+                    eh.update(entry.key_ptr.*);
+                    entry.value_ptr.*.hash(&eh);
+                    acc ^= eh.final();
+                }
+                hasher.update(std.mem.asBytes(&acc));
+            },
+            .primitive_array => |pa| switch (pa) {
+                .bool => |s| for (s) |b| hasher.update(&[_]u8{@intFromBool(b)}),
+                .string => |s| for (s) |x| hasher.update(x),
+                .int => |s| hasher.update(std.mem.sliceAsBytes(s)),
+                .double => |s| for (s) |x| hashDouble(hasher, x),
+            },
+        }
+    }
+
+    /// Deep structural equality. Maps compare order-insensitively.
+    pub fn eql(a: AttributeValue, b: AttributeValue) bool {
+        if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+        return switch (a) {
+            .empty => true,
+            .bool => a.bool == b.bool,
+            .int => a.int == b.int,
+            .double => eqlDouble(a.double, b.double),
+            .string => std.mem.eql(u8, a.string, b.string),
+            .bytes => std.mem.eql(u8, a.bytes, b.bytes),
+            .array => blk: {
+                if (a.array.len != b.array.len) break :blk false;
+                for (a.array, b.array) |x, y| if (!x.eql(y)) break :blk false;
+                break :blk true;
+            },
+            .map => blk: {
+                if (a.map.count() != b.map.count()) break :blk false;
+                var it = a.map.iterator();
+                while (it.next()) |entry| {
+                    const other = b.map.get(entry.key_ptr.*) orelse break :blk false;
+                    if (!entry.value_ptr.*.eql(other)) break :blk false;
+                }
+                break :blk true;
+            },
+            .primitive_array => a.primitive_array.eql(b.primitive_array),
+        };
+    }
 
     fn toString(self: AttributeValue, allocator: std.mem.Allocator) ![]const u8 {
         switch (self) {
+            .empty => return allocator.dupe(u8, ""),
             .bool => {
                 const ret: []const u8 = if (self.bool) "0" else "1";
                 return allocator.dupe(u8, ret);
             },
             .string => return allocator.dupe(u8, self.string),
+            .bytes => return allocator.dupe(u8, self.bytes),
             .int => return allocator.print("{d}", .{self.int}),
             .double => return allocator.print("{d}", .{self.double}),
-            .baggage => return allocator.dupe(u8, "<baggage>"),
+            .array => return allocator.dupe(u8, "<array>"),
+            .map => return allocator.dupe(u8, "<map>"),
+            .primitive_array => return allocator.dupe(u8, "<array>"),
         }
     }
 
     fn toStringNoAlloc(self: AttributeValue) []const u8 {
         switch (self) {
+            .empty => return "",
             .bool => return if (self.bool) "0" else "1",
             .string => return self.string,
+            .bytes => return self.bytes,
             .int => {
                 // Thread-local buffer: safe against concurrent formatting across threads.
                 const S = struct {
@@ -65,18 +270,38 @@ pub const AttributeValue = union(enum) {
                 const result = std.mem.print(&S.buf, "{d}", .{self.double}) catch unreachable;
                 return S.buf[0..result.len];
             },
-            .baggage => return "<baggage>",
+            .array => return "<array>",
+            .map => return "<map>",
+            .primitive_array => return "<array>",
         }
     }
 
-    /// Custom JSON serialization to handle baggage case
+    /// Custom JSON serialization for the AnyValue variants.
     pub fn jsonStringify(self: AttributeValue, jws: anytype) !void {
         switch (self) {
+            .empty => try jws.write(null),
             .bool => |v| try jws.write(v),
             .string => |v| try jws.write(v),
+            .bytes => |v| try jws.write(v),
             .int => |v| try jws.write(v),
             .double => |v| try jws.write(v),
-            .baggage => try jws.write("<baggage>"),
+            .array => |arr| {
+                try jws.beginArray();
+                for (arr) |elem| try elem.jsonStringify(jws);
+                try jws.endArray();
+            },
+            .map => |m| {
+                try jws.beginObject();
+                var it = m.iterator();
+                while (it.next()) |entry| {
+                    try jws.objectField(entry.key_ptr.*);
+                    try entry.value_ptr.*.jsonStringify(jws);
+                }
+                try jws.endObject();
+            },
+            .primitive_array => |pa| switch (pa) {
+                inline else => |slice| try jws.write(slice),
+            },
         }
     }
 };
@@ -98,18 +323,19 @@ pub const Attribute = struct {
         const key = try allocator.dupe(u8, attr.key);
         errdefer allocator.free(key);
 
-        const value = switch (attr.value) {
-            .string => AttributeValue{ .string = try allocator.dupe(u8, attr.value.string) },
-            .bool => AttributeValue{ .bool = attr.value.bool },
-            .int => AttributeValue{ .int = attr.value.int },
-            .double => AttributeValue{ .double = attr.value.double },
-            .baggage => AttributeValue{ .baggage = attr.value.baggage },
-        };
+        const value = try attr.value.dupe(allocator);
 
         return Attribute{
             .key = key,
             .value = value,
         };
+    }
+
+    /// Frees the key and recursively frees the value. Only call it on attributes
+    /// whose payload was copied with `dupe`; borrowed attributes must not be freed.
+    pub fn deinit(self: Attribute, allocator: std.mem.Allocator) void {
+        allocator.free(self.key);
+        self.value.deinit(allocator);
     }
 };
 
@@ -153,7 +379,7 @@ pub const Attributes = struct {
 
             for (to_sort) |attr| {
                 h.update(attr.key);
-                h.update(attr.value.toStringNoAlloc());
+                attr.value.hash(&h);
             }
             return h.final();
         }
@@ -166,11 +392,7 @@ pub const Attributes = struct {
             var compared: usize = 0;
             for (aAttrs) |aAttr| {
                 for (bAttrs) |bAttr| {
-                    const same_value = if (aAttr.value == .string and bAttr.value == .string)
-                        std.mem.eql(u8, aAttr.value.string, bAttr.value.string)
-                    else
-                        std.meta.eql(aAttr.value, bAttr.value);
-                    if (std.mem.eql(u8, aAttr.key, bAttr.key) and same_value) {
+                    if (std.mem.eql(u8, aAttr.key, bAttr.key) and aAttr.value.eql(bAttr.value)) {
                         compared += 1;
                     }
                 }
@@ -311,6 +533,71 @@ test "attribute empty string to string" {
         defer std.testing.allocator.free(str);
         try std.testing.expectEqualStrings("", str);
     }
+}
+
+test "AttributeValue dupe and deinit round-trip a nested AnyValue" {
+    const allocator = std.testing.allocator;
+
+    var map: AttributeValue.Map = .{};
+    defer map.deinit(allocator);
+    try map.put(allocator, "array", .{ .array = &[_]AttributeValue{
+        .{ .int = 1 },
+        .empty,
+        .{ .string = "two" },
+    } });
+    try map.put(allocator, "bytes", .{ .bytes = &[_]u8{ 0xDE, 0xAD } });
+    try map.put(allocator, "ports", .{ .primitive_array = .{ .int = &[_]i64{ 80, 443 } } });
+
+    const original: AttributeValue = .{ .map = map };
+
+    const copy = try original.dupe(allocator);
+    defer copy.deinit(allocator);
+
+    try std.testing.expect(original.eql(copy));
+    try std.testing.expectEqual(@as(i64, 1), copy.map.get("array").?.array[0].int);
+    try std.testing.expect(copy.map.get("array").?.array[1] == .empty);
+    try std.testing.expectEqualStrings("two", copy.map.get("array").?.array[2].string);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0xDE, 0xAD }, copy.map.get("bytes").?.bytes);
+    try std.testing.expectEqualSlices(i64, &[_]i64{ 80, 443 }, copy.map.get("ports").?.primitive_array.int);
+}
+
+test "AttributeValue eql and hash ignore map entry order" {
+    const allocator = std.testing.allocator;
+
+    var a: AttributeValue.Map = .{};
+    defer a.deinit(allocator);
+    try a.put(allocator, "x", .{ .int = 1 });
+    try a.put(allocator, "y", .{ .string = "v" });
+
+    var b: AttributeValue.Map = .{};
+    defer b.deinit(allocator);
+    try b.put(allocator, "y", .{ .string = "v" });
+    try b.put(allocator, "x", .{ .int = 1 });
+
+    const va: AttributeValue = .{ .map = a };
+    const vb: AttributeValue = .{ .map = b };
+
+    try std.testing.expect(va.eql(vb));
+
+    var ha = std.hash.Wyhash.init(0);
+    var hb = std.hash.Wyhash.init(0);
+    va.hash(&ha);
+    vb.hash(&hb);
+    try std.testing.expectEqual(ha.final(), hb.final());
+}
+
+test "AttributeValue eql distinguishes different values and types" {
+    const empty_a: AttributeValue = .empty;
+    const empty_b: AttributeValue = .empty;
+    try std.testing.expect(empty_a.eql(empty_b));
+
+    const as_string: AttributeValue = .{ .string = "hi" };
+    const as_bytes: AttributeValue = .{ .bytes = "hi" };
+    try std.testing.expect(!as_string.eql(as_bytes));
+
+    const arr1: AttributeValue = .{ .array = &[_]AttributeValue{ .{ .int = 1 }, .{ .int = 2 } } };
+    const arr2: AttributeValue = .{ .array = &[_]AttributeValue{ .{ .int = 1 }, .{ .int = 3 } } };
+    try std.testing.expect(!arr1.eql(arr2));
 }
 
 test "attributes are read from list of strings" {

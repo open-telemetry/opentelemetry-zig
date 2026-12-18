@@ -21,6 +21,14 @@ fn toAttributeValue(v: anytype) AttributeValue {
         .pointer => |p| switch (p.size) {
             .slice => if (p.child == u8)
                 .{ .string = v }
+            else if (p.child == []const u8)
+                .{ .primitive_array = .{ .string = v } }
+            else if (p.child == i64)
+                .{ .primitive_array = .{ .int = v } }
+            else if (p.child == f64)
+                .{ .primitive_array = .{ .double = v } }
+            else if (p.child == bool)
+                .{ .primitive_array = .{ .bool = v } }
             else
                 @compileError("unsupported slice type for attribute value: " ++ @typeName(T)),
             .one => switch (@typeInfo(p.child)) {
@@ -100,6 +108,7 @@ fn declaredTag(comptime T: type) ?ValueTag {
     if (V == i64) return .int;
     if (V == f64) return .double;
     if (V == bool) return .bool;
+    if (V == []const []const u8 or V == []const i64 or V == []const f64 or V == []const bool) return .primitive_array;
     @compileError("the attribute " ++ @typeName(T) ++ " has values of type " ++ @typeName(V) ++ ", which an AttributeValue cannot hold");
 }
 
@@ -111,8 +120,33 @@ fn tagOf(comptime T: type) ?ValueTag {
         .int, .comptime_int => .int,
         .float, .comptime_float => .double,
         .@"enum" => if (@hasDecl(T, "toInt") and !@hasDecl(T, "toString")) .int else .string,
+        .pointer => |p| if (p.size == .slice and
+            (p.child == []const u8 or p.child == i64 or p.child == f64 or p.child == bool))
+            .primitive_array
+        else
+            null,
         else => null,
     };
+}
+
+/// The element type of a primitive-array value, e.g. `[]const i64` for an int array,
+/// or null for a value that is not a homogeneous primitive array. Used to tell the
+/// array kinds apart, since they all share the `.primitive_array` tag.
+fn primitiveArrayType(comptime T: type) ?type {
+    return switch (T) {
+        []const []const u8, []const i64, []const f64, []const bool => T,
+        else => null,
+    };
+}
+
+/// The primitive-array element type a semantic convention definition declares, or
+/// null when it declares none.
+fn declaredArrayType(comptime Definition: type) ?type {
+    if (@typeInfo(Definition) != .@"struct" or !@hasField(Definition, "examples")) return null;
+    const Examples = @FieldType(Definition, "examples");
+    if (@typeInfo(Examples) != .optional or @typeInfo(@typeInfo(Examples).optional.child) != .pointer) return null;
+    const V = std.meta.Child(std.meta.Child(Examples));
+    return primitiveArrayType(V);
 }
 
 /// Fails to compile if `T` is not a value the attribute `definition` declares. An integer
@@ -120,7 +154,17 @@ fn tagOf(comptime T: type) ?ValueTag {
 fn checkValueType(comptime Definition: type, comptime T: type) void {
     const declared = comptime declaredTag(Definition) orelse return;
     const found = comptime tagOf(T) orelse return;
-    if (found == declared or (declared == .double and T == comptime_int)) return;
+    if (found == declared or (declared == .double and T == comptime_int)) {
+        // All homogeneous arrays share the `.primitive_array` tag, so also check
+        // the element type to keep e.g. a `[]const i64` out of a string-array key.
+        if (declared == .primitive_array) {
+            const declared_array = comptime declaredArrayType(Definition).?;
+            if (T != declared_array) {
+                @compileError("the attribute definition " ++ @typeName(Definition) ++ " expects " ++ @typeName(declared_array) ++ " values, found " ++ @typeName(T));
+            }
+        }
+        return;
+    }
     @compileError("the attribute definition " ++ @typeName(Definition) ++ " expects " ++ @tagName(declared) ++ " values, found " ++ @typeName(T));
 }
 
@@ -394,6 +438,30 @@ test "fromPairs accepts the values its key declares" {
     try std.testing.expectEqual(@as(i64, 1), attrs[6].value.int);
     try std.testing.expectEqual(@as(i64, 0), attrs[7].value.int);
     try std.testing.expectEqual(@as(i64, 2), attrs[8].value.int);
+}
+
+test "fromPairs accepts a homogeneous array for an array-typed definition" {
+    // Shape of the semconv array attributes, e.g. StringArrayAttribute =
+    // Attribute([]const []const u8), whose `examples` is ?[]const ([]const []const u8).
+    const StringArrayDefinition = struct { name: []const u8, examples: ?[]const []const []const u8 = null };
+    const IntArrayDefinition = struct { name: []const u8, examples: ?[]const []const i64 = null };
+
+    const command_args: StringArrayDefinition = .{ .name = "process.command_args" };
+    const ports: IntArrayDefinition = .{ .name = "server.ports" };
+
+    var args: []const []const u8 = &.{};
+    args = &[_][]const u8{ "cmd", "--flag" };
+    const port_list: []const i64 = &[_]i64{ 80, 443 };
+
+    const attrs = fromPairs(.{
+        .{ command_args, args },
+        .{ ports, port_list },
+    });
+
+    try std.testing.expectEqualStrings("process.command_args", attrs[0].key);
+    try std.testing.expectEqualStrings("cmd", attrs[0].value.primitive_array.string[0]);
+    try std.testing.expectEqualStrings("--flag", attrs[0].value.primitive_array.string[1]);
+    try std.testing.expectEqualSlices(i64, &[_]i64{ 80, 443 }, attrs[1].value.primitive_array.int);
 }
 
 test "fromPairs accepts runtime values" {

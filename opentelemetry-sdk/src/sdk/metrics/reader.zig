@@ -616,11 +616,9 @@ test "metric reader exports observable counter totals" {
     const observer = struct {
         fn observeTotal(
             context: AsyncInstrument.ObservedContext,
-            alloc: std.mem.Allocator,
-        ) AsyncInstrument.MetricObserveError!MeasurementsData {
-            const data = try alloc.alloc(DataPoint(i64), 1);
-            data[0] = .{ .value = context.into(i64).?.* };
-            return .{ .int = data };
+            measurements: *AsyncInstrument.Observer,
+        ) AsyncInstrument.MetricObserveError!void {
+            try measurements.observe(context.into(i64).?.*, .{});
         }
     };
 

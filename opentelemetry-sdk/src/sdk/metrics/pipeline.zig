@@ -730,7 +730,6 @@ pub const Pipeline = struct {
             const instr = task.instr;
             const data_points: MeasurementsData = instr.getInstrumentsData(collect_allocator) catch |err| switch (err) {
                 error.CallbackExecutionFailed,
-                error.UnsupportedDataPointTypeReturnedByCallback,
                 error.NonUniformMeasurementsDataType,
                 => {
                     log.err("error observing instrument {s}: {}", .{ instr.opts.name, err });
@@ -1230,15 +1229,13 @@ test "pipeline: observable callback failure preserves sync metrics and re-entran
     const io = std.testing.io;
 
     const Callbacks = struct {
-        fn failingObserve(_: Async.ObservedContext, _: std.mem.Allocator) Async.MetricObserveError!MeasurementsData {
+        fn failingObserve(_: Async.ObservedContext, _: *Async.Observer) Async.MetricObserveError!void {
             return Async.MetricObserveError.CallbackExecutionFailed;
         }
-        fn reentrantObserve(ctx: Async.ObservedContext, alloc: std.mem.Allocator) Async.MetricObserveError!MeasurementsData {
+        fn reentrantObserve(ctx: Async.ObservedContext, observer: *Async.Observer) Async.MetricObserveError!void {
             const provider = ctx.into(MeterProvider).?;
             _ = provider.getMeter(.{ .name = "callback-meter" }) catch return Async.MetricObserveError.CallbackExecutionFailed;
-            const pts = try alloc.alloc(DataPoint(i64), 1);
-            pts[0] = .{ .value = 42 };
-            return .{ .int = pts };
+            try observer.observe(42, .{});
         }
     };
 
@@ -1275,11 +1272,8 @@ test "pipeline: two readers track independent observable collection windows" {
     const io = std.testing.io;
 
     const Observer = struct {
-        fn observe(ctx: Async.ObservedContext, alloc: std.mem.Allocator) Async.MetricObserveError!MeasurementsData {
-            const val = ctx.into(i64).?.*;
-            const pts = try alloc.alloc(DataPoint(i64), 1);
-            pts[0] = .{ .value = val };
-            return .{ .int = pts };
+        fn observe(ctx: Async.ObservedContext, observer: *Async.Observer) Async.MetricObserveError!void {
+            try observer.observe(ctx.into(i64).?.*, .{});
         }
     };
 
@@ -1359,15 +1353,13 @@ test "pipeline: invalid observable aggregation logs error and preserves healthy 
             };
         }
 
-        fn unexpectedObserve(_: Async.ObservedContext, _: std.mem.Allocator) Async.MetricObserveError!MeasurementsData {
+        fn unexpectedObserve(_: Async.ObservedContext, _: *Async.Observer) Async.MetricObserveError!void {
             invalid_callback_called = true;
             return error.CallbackExecutionFailed;
         }
 
-        fn observe(_: Async.ObservedContext, alloc: std.mem.Allocator) Async.MetricObserveError!MeasurementsData {
-            const pts = try alloc.alloc(DataPoint(i64), 1);
-            pts[0] = .{ .value = 7 };
-            return .{ .int = pts };
+        fn observe(_: Async.ObservedContext, observer: *Async.Observer) Async.MetricObserveError!void {
+            try observer.observe(7, .{});
         }
     };
     Callbacks.invalid_callback_called = false;

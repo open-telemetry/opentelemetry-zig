@@ -1132,11 +1132,7 @@ test "async instrument registered in meter" {
     defer mp.deinit();
 
     const background = struct {
-        fn observe(_: AsyncInstrument.ObservedContext, _: std.mem.Allocator) MetricObserveError!MeasurementsData {
-            return MeasurementsData{
-                .int = &.{},
-            };
-        }
+        fn observe(_: AsyncInstrument.ObservedContext, _: *AsyncInstrument.Observer) MetricObserveError!void {}
     };
 
     const name = "test-async-counter";

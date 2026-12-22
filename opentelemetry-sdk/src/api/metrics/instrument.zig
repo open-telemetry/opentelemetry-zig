@@ -55,6 +55,22 @@ pub const Kind = enum {
     }
 };
 
+/// An asynchronous instrument, by the type of the values it observes.
+fn Observable(comptime K: Kind) type {
+    return union(enum) {
+        int: *AsyncInstrument.ObservableInstrument(K, i64),
+        double: *AsyncInstrument.ObservableInstrument(K, f64),
+
+        fn from(comptime T: type, i: *AsyncInstrument.ObservableInstrument(K, T)) @This() {
+            return switch (T) {
+                i64 => .{ .int = i },
+                f64 => .{ .double = i },
+                else => comptime unreachable, // rejected by Observer
+            };
+        }
+    };
+}
+
 const instrumentData = union(enum) {
     // Synchronous instruments.
     Counter_u16: *Counter(u16),
@@ -77,9 +93,9 @@ const instrumentData = union(enum) {
     Gauge_f32: *Gauge(f32),
     Gauge_f64: *Gauge(f64),
     // Async instruments.
-    ObservableCounter: *AsyncInstrument.ObservableInstrument(.ObservableCounter),
-    ObservableUpDownCounter: *AsyncInstrument.ObservableInstrument(.ObservableUpDownCounter),
-    ObservableGauge: *AsyncInstrument.ObservableInstrument(.ObservableGauge),
+    ObservableCounter: Observable(.ObservableCounter),
+    ObservableUpDownCounter: Observable(.ObservableUpDownCounter),
+    ObservableGauge: Observable(.ObservableGauge),
 };
 
 /// Instrument is a container of all supported instrument types.
@@ -180,59 +196,68 @@ pub const Instrument = struct {
     pub fn asyncCounter(
         self: *Self,
         io: std.Io,
+        comptime T: type,
         context: AsyncInstrument.ObservedContext,
-        callbacks: ?[]AsyncInstrument.ObserveMeasures,
-    ) !*AsyncInstrument.ObservableInstrument(.ObservableCounter) {
-        const i = try self.allocator.create(AsyncInstrument.ObservableInstrument(.ObservableCounter));
-        i.* = AsyncInstrument.ObservableInstrument(.ObservableCounter).init(self.allocator, io, context);
+        callbacks: ?[]AsyncInstrument.ObserveMeasures(T),
+    ) !*AsyncInstrument.ObservableInstrument(.ObservableCounter, T) {
+        const i = try self.allocator.create(AsyncInstrument.ObservableInstrument(.ObservableCounter, T));
+        i.* = AsyncInstrument.ObservableInstrument(.ObservableCounter, T).init(self.allocator, io, context);
 
         if (callbacks) |cb| {
             for (cb) |c| {
                 try i.registerCallback(c);
             }
         }
-        self.data = .{ .ObservableCounter = i };
+        self.data = .{ .ObservableCounter = .from(T, i) };
         return i;
     }
 
     pub fn asyncUpDownCounter(
         self: *Self,
         io: std.Io,
+        comptime T: type,
         context: AsyncInstrument.ObservedContext,
-        callbacks: ?[]AsyncInstrument.ObserveMeasures,
-    ) !*AsyncInstrument.ObservableInstrument(.ObservableUpDownCounter) {
-        const i = try self.allocator.create(AsyncInstrument.ObservableInstrument(.ObservableUpDownCounter));
-        i.* = AsyncInstrument.ObservableInstrument(.ObservableUpDownCounter).init(self.allocator, io, context);
+        callbacks: ?[]AsyncInstrument.ObserveMeasures(T),
+    ) !*AsyncInstrument.ObservableInstrument(.ObservableUpDownCounter, T) {
+        const i = try self.allocator.create(AsyncInstrument.ObservableInstrument(.ObservableUpDownCounter, T));
+        i.* = AsyncInstrument.ObservableInstrument(.ObservableUpDownCounter, T).init(self.allocator, io, context);
 
         if (callbacks) |cb| {
             for (cb) |c| {
                 try i.registerCallback(c);
             }
         }
-        self.data = .{ .ObservableUpDownCounter = i };
+        self.data = .{ .ObservableUpDownCounter = .from(T, i) };
         return i;
     }
 
     pub fn asyncGauge(
         self: *Self,
         io: std.Io,
+        comptime T: type,
         context: AsyncInstrument.ObservedContext,
-        callbacks: ?[]AsyncInstrument.ObserveMeasures,
-    ) !*AsyncInstrument.ObservableInstrument(.ObservableGauge) {
-        const i = try self.allocator.create(AsyncInstrument.ObservableInstrument(.ObservableGauge));
-        i.* = AsyncInstrument.ObservableInstrument(.ObservableGauge).init(self.allocator, io, context);
+        callbacks: ?[]AsyncInstrument.ObserveMeasures(T),
+    ) !*AsyncInstrument.ObservableInstrument(.ObservableGauge, T) {
+        const i = try self.allocator.create(AsyncInstrument.ObservableInstrument(.ObservableGauge, T));
+        i.* = AsyncInstrument.ObservableInstrument(.ObservableGauge, T).init(self.allocator, io, context);
 
         if (callbacks) |cb| {
             for (cb) |c| {
                 try i.registerCallback(c);
             }
         }
-        self.data = .{ .ObservableGauge = i };
+        self.data = .{ .ObservableGauge = .from(T, i) };
         return i;
     }
 
     pub fn deinit(self: *Self) void {
         switch (self.data) {
+            inline .ObservableCounter, .ObservableUpDownCounter, .ObservableGauge => |observable| switch (observable) {
+                inline else => |i| {
+                    i.deinit();
+                    self.allocator.destroy(i);
+                },
+            },
             inline else => |i| {
                 i.deinit();
                 self.allocator.destroy(i);
@@ -244,6 +269,7 @@ pub const Instrument = struct {
     pub fn isFloat(self: *const Self) bool {
         return switch (self.data) {
             .Histogram_f32, .Histogram_f64, .Gauge_f32, .Gauge_f64 => true,
+            inline .ObservableCounter, .ObservableUpDownCounter, .ObservableGauge => |observable| observable == .double,
             else => false,
         };
     }
@@ -291,7 +317,9 @@ pub const Instrument = struct {
 
     pub fn asyncCreatedNs(self: *const Self) ?u64 {
         return switch (self.data) {
-            inline .ObservableCounter, .ObservableUpDownCounter, .ObservableGauge => |i| i.created_ns,
+            inline .ObservableCounter, .ObservableUpDownCounter, .ObservableGauge => |observable| switch (observable) {
+                inline else => |i| i.created_ns,
+            },
             else => null,
         };
     }
@@ -338,7 +366,9 @@ pub const Instrument = struct {
 
     pub fn getInstrumentsData(self: Self, allocator: std.mem.Allocator) !MeasurementsData {
         return switch (self.data) {
-            inline .ObservableCounter, .ObservableUpDownCounter, .ObservableGauge => |i| i.measurementsData(allocator),
+            inline .ObservableCounter, .ObservableUpDownCounter, .ObservableGauge => |observable| switch (observable) {
+                inline else => |i| i.measurementsData(allocator),
+            },
             else => error.SynchronousCollectionRequiresMetricReader,
         };
     }
@@ -1132,17 +1162,18 @@ test "async instrument registered in meter" {
     defer mp.deinit();
 
     const background = struct {
-        fn observe(_: AsyncInstrument.ObservedContext, _: *AsyncInstrument.Observer) MetricObserveError!void {}
+        fn observe(_: AsyncInstrument.ObservedContext, _: *AsyncInstrument.Observer(i64)) MetricObserveError!void {}
     };
 
     const name = "test-async-counter";
     const meter = try mp.getMeter(.{ .name = "test-meter" });
 
-    var callbacks = [_]AsyncInstrument.ObserveMeasures{
+    var callbacks = [_]AsyncInstrument.ObserveMeasures(i64){
         background.observe,
     };
 
     var async_counter = try meter.createObservableCounter(
+        i64,
         .{ .name = name },
         .{},
         &callbacks,

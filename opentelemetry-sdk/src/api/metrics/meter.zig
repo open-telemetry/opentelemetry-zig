@@ -487,14 +487,16 @@ pub const Meter = struct {
     /// Create an ObservableCounter instrument that can be used to observe values asynchronously.
     /// This instrument is used to report counters with absolute values.
     /// See https://opentelemetry.io/docs/specs/otel/metrics/api/#asynchronous-counter.
+    /// `T` is the type of the observed values: `i64` or `f64`.
     pub fn createObservableCounter(
         self: *Self,
+        comptime T: type,
         options: InstrumentOptions,
         context: AsyncInstrument.ObservedContext,
-        callbacks: ?[]AsyncInstrument.ObserveMeasures,
-    ) !*AsyncInstrument.ObservableInstrument(.ObservableCounter) {
+        callbacks: ?[]AsyncInstrument.ObserveMeasures(T),
+    ) !*AsyncInstrument.ObservableInstrument(.ObservableCounter, T) {
         var i = try Instrument.new(.ObservableCounter, options, self.allocator);
-        const c = i.asyncCounter(self.io, context, callbacks) catch |err| {
+        const c = i.asyncCounter(self.io, T, context, callbacks) catch |err| {
             self.allocator.destroy(i);
             return err;
         };
@@ -508,14 +510,16 @@ pub const Meter = struct {
     /// Create an ObservableUpDownCounter instrument that can be used to observe values asynchronously.
     /// This instrument is used to report counters with absolute values that can go up and down.
     /// See https://opentelemetry.io/docs/specs/otel/metrics/api/#asynchronous-updowncounter.
+    /// `T` is the type of the observed values: `i64` or `f64`.
     pub fn createObservableUpDownCounter(
         self: *Self,
+        comptime T: type,
         options: InstrumentOptions,
         context: AsyncInstrument.ObservedContext,
-        callbacks: ?[]AsyncInstrument.ObserveMeasures,
-    ) !*AsyncInstrument.ObservableInstrument(.ObservableUpDownCounter) {
+        callbacks: ?[]AsyncInstrument.ObserveMeasures(T),
+    ) !*AsyncInstrument.ObservableInstrument(.ObservableUpDownCounter, T) {
         var i = try Instrument.new(.ObservableUpDownCounter, options, self.allocator);
-        const c = i.asyncUpDownCounter(self.io, context, callbacks) catch |err| {
+        const c = i.asyncUpDownCounter(self.io, T, context, callbacks) catch |err| {
             self.allocator.destroy(i);
             return err;
         };
@@ -528,14 +532,16 @@ pub const Meter = struct {
 
     /// Create an ObservableGauge instrument that can be used to observe values asynchronously.
     /// See https://opentelemetry.io/docs/specs/otel/metrics/api/#asynchronous-gauge.
+    /// `T` is the type of the observed values: `i64` or `f64`.
     pub fn createObservableGauge(
         self: *Self,
+        comptime T: type,
         options: InstrumentOptions,
         context: AsyncInstrument.ObservedContext,
-        callbacks: ?[]AsyncInstrument.ObserveMeasures,
-    ) !*AsyncInstrument.ObservableInstrument(.ObservableGauge) {
+        callbacks: ?[]AsyncInstrument.ObserveMeasures(T),
+    ) !*AsyncInstrument.ObservableInstrument(.ObservableGauge, T) {
         var i = try Instrument.new(.ObservableGauge, options, self.allocator);
-        const g = i.asyncGauge(self.io, context, callbacks) catch |err| {
+        const g = i.asyncGauge(self.io, T, context, callbacks) catch |err| {
             self.allocator.destroy(i);
             return err;
         };

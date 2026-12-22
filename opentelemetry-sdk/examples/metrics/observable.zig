@@ -9,7 +9,7 @@ var observed_temperature: f64 = 21.5;
 // The callback type and its parameter and return types are all reachable from `sdk.metrics`.
 fn observeTemperature(
     context: metrics_sdk.ObservedContext,
-    observer: *metrics_sdk.Observer,
+    observer: *metrics_sdk.Observer(f64),
 ) metrics_sdk.MetricObserveError!void {
     const reading = context.into(f64) orelse return error.CallbackExecutionFailed;
     try observer.observe(reading.*, .{ "room", @as([]const u8, "kitchen") });
@@ -36,7 +36,7 @@ pub fn main(init: std.process.Init) !void {
     defer mr.deinit();
     try mp.addReader(mr);
 
-    const gauge = try meter.createObservableGauge(.{
+    const gauge = try meter.createObservableGauge(f64, .{
         .name = "room_temperature",
         .description = "temperature read from a sensor",
         .unit = "Cel",

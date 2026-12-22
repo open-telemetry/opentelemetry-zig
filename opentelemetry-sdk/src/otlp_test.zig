@@ -681,3 +681,104 @@ test "otlp ExportFile appends metrics to file" {
     }
     try std.testing.expectEqual(how_many_lines, lines_count);
 }
+
+test "otlp HTTPClient retry preserves extra headers after ConfigOptions is freed" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const RetryHeaderServer = struct {
+        server: *HTTPTestServer,
+        config_freed: *std.Io.Event,
+        retry_ok: *std.atomic.Value(bool),
+
+        fn run(ctx: *@This()) void {
+            // Request 0: return 503 to trigger detached retry.
+            {
+                var stream = ctx.server.net_server.accept(ctx.server.io) catch return;
+                defer stream.close(ctx.server.io);
+                var read_buf: [4096]u8 = undefined;
+                var write_buf: [4096]u8 = undefined;
+                var cr = stream.reader(ctx.server.io, &read_buf);
+                var cw = stream.writer(ctx.server.io, &write_buf);
+                var hs = std.http.Server.init(&cr.interface, &cw.interface);
+                var req = hs.receiveHead() catch return;
+                req.respond("", .{ .status = .service_unavailable }) catch return;
+            }
+
+            // Wait until the caller has overwritten headers and freed ConfigOptions.
+            ctx.config_freed.wait(ctx.server.io) catch return;
+
+            // Request 1 (from detached retry thread): verify extra header is intact.
+            {
+                var stream = ctx.server.net_server.accept(ctx.server.io) catch return;
+                defer stream.close(ctx.server.io);
+                var read_buf: [4096]u8 = undefined;
+                var write_buf: [4096]u8 = undefined;
+                var cr = stream.reader(ctx.server.io, &read_buf);
+                var cw = stream.writer(ctx.server.io, &write_buf);
+                var hs = std.http.Server.init(&cr.interface, &cw.interface);
+                var req = hs.receiveHead() catch return;
+
+                var it = req.iterateHeaders();
+                while (it.next()) |h| {
+                    if (std.mem.eql(u8, h.name, "test-header") and std.mem.eql(u8, h.value, "test-value")) {
+                        ctx.retry_ok.store(true, .release);
+                        req.respond("", .{ .status = .ok }) catch return;
+                        return;
+                    }
+                }
+                req.respond("", .{ .status = .bad_request }) catch {};
+            }
+        }
+    };
+
+    var server = try HTTPTestServer.init(allocator, io, badRequest);
+    defer server.deinit();
+
+    var config_freed: std.Io.Event = .unset;
+    var retry_ok = std.atomic.Value(bool).init(false);
+    var srv_ctx = RetryHeaderServer{
+        .server = server,
+        .config_freed = &config_freed,
+        .retry_ok = &retry_ok,
+    };
+    const thread = try std.Thread.spawn(.{}, RetryHeaderServer.run, .{&srv_ctx});
+
+    var dummy = try emptyMetricsExportRequest(allocator);
+    defer dummy.deinit(allocator);
+
+    {
+        var env_map = std.process.Environ.Map.init(allocator);
+        defer env_map.deinit();
+        const config = try ConfigOptions.init(allocator, &env_map);
+        errdefer config.deinit();
+
+        config.retryConfig = .{
+            .max_retries = 2,
+            .base_delay_ms = 1,
+            .max_delay_ms = 1,
+        };
+
+        const endpoint = try allocator.print("127.0.0.1:{d}", .{server.port()});
+        defer allocator.free(endpoint);
+        config.endpoint = endpoint;
+
+        const headers_buf = try allocator.dupe(u8, "test-header=test-value");
+        config.headers = headers_buf;
+
+        const result = otlp.Export(allocator, io, config, otlp.Signal.Data{ .metrics = dummy });
+        try std.testing.expectError(otlp.ExportError.RequestEnqueuedForRetry, result);
+
+        // Poison and free both the headers string and ConfigOptions before the retry runs.
+        @memset(headers_buf, 'X');
+        allocator.free(headers_buf);
+        config.deinit();
+    }
+
+    config_freed.set(io);
+    thread.join();
+    // Allow the detached retry thread to finish freeFetchOptions before test exit.
+    std.Io.sleep(io, .fromNanoseconds(10 * std.time.ns_per_ms), .awake) catch {};
+
+    try std.testing.expect(retry_ok.load(.acquire));
+}

@@ -1309,10 +1309,29 @@ const HTTPClient = struct {
     fn cloneFetchOptions(allocator: std.mem.Allocator, opts: http.Client.FetchOptions) !http.Client.FetchOptions {
         var cloned = opts;
         cloned.location = .{ .url = try allocator.dupe(u8, opts.location.url) };
+        errdefer allocator.free(cloned.location.url);
         if (opts.payload) |payload| {
             cloned.payload = try allocator.dupe(u8, payload);
         }
-        cloned.extra_headers = try allocator.dupe(http.Header, opts.extra_headers);
+        errdefer if (cloned.payload) |payload| allocator.free(payload);
+
+        const headers = try allocator.alloc(http.Header, opts.extra_headers.len);
+        var cloned_count: usize = 0;
+        errdefer {
+            for (headers[0..cloned_count]) |header| {
+                allocator.free(header.name);
+                allocator.free(header.value);
+            }
+            allocator.free(headers);
+        }
+        for (opts.extra_headers, headers) |src, *dst| {
+            const name = try allocator.dupe(u8, src.name);
+            errdefer allocator.free(name);
+            const value = try allocator.dupe(u8, src.value);
+            dst.* = .{ .name = name, .value = value };
+            cloned_count += 1;
+        }
+        cloned.extra_headers = headers;
 
         return cloned;
     }
@@ -1321,6 +1340,10 @@ const HTTPClient = struct {
         allocator.free(req.location.url);
         if (req.payload) |payload| {
             allocator.free(payload);
+        }
+        for (req.extra_headers) |header| {
+            allocator.free(header.name);
+            allocator.free(header.value);
         }
         allocator.free(req.extra_headers);
     }
@@ -1512,6 +1535,44 @@ test "otlp HTTPClient TLS files" {
     // The file is the only trusted CA: the system roots are never loaded.
     try std.testing.expectEqual(1, client.client.ca_bundle.map.count());
     try std.testing.expect(client.client.now != null);
+}
+
+test "otlp HTTPClient cloneFetchOptions owns extra headers" {
+    try std.testing.checkAllAllocationFailures(
+        std.testing.allocator,
+        cloneFetchOptionsAllocationFailure,
+        .{},
+    );
+}
+
+fn cloneFetchOptionsAllocationFailure(allocator: std.mem.Allocator) !void {
+    const name = try allocator.dupe(u8, "authorization");
+    const value = allocator.dupe(u8, "Bearer secret") catch |err| {
+        allocator.free(name);
+        return err;
+    };
+    var source_freed = false;
+    defer if (!source_freed) {
+        allocator.free(name);
+        allocator.free(value);
+    };
+
+    const headers = [_]http.Header{.{ .name = name, .value = value }};
+    const cloned = try HTTPClient.cloneFetchOptions(allocator, .{
+        .location = .{ .url = "http://127.0.0.1:4318/v1/metrics" },
+        .payload = "payload",
+        .extra_headers = &headers,
+    });
+    defer HTTPClient.freeFetchOptions(allocator, cloned);
+
+    allocator.free(name);
+    allocator.free(value);
+    source_freed = true;
+
+    try std.testing.expectEqualStrings("http://127.0.0.1:4318/v1/metrics", cloned.location.url);
+    try std.testing.expectEqualStrings("payload", cloned.payload.?);
+    try std.testing.expectEqualStrings("authorization", cloned.extra_headers[0].name);
+    try std.testing.expectEqualStrings("Bearer secret", cloned.extra_headers[0].value);
 }
 
 test "otlp exp backoff delay calculation" {

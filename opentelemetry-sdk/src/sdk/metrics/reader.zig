@@ -616,11 +616,9 @@ test "metric reader exports observable counter totals" {
     const observer = struct {
         fn observeTotal(
             context: AsyncInstrument.ObservedContext,
-            alloc: std.mem.Allocator,
-        ) AsyncInstrument.MetricObserveError!MeasurementsData {
-            const data = try alloc.alloc(DataPoint(i64), 1);
-            data[0] = .{ .value = context.into(i64).?.* };
-            return .{ .int = data };
+            measurements: *AsyncInstrument.Observer(i64),
+        ) AsyncInstrument.MetricObserveError!void {
+            try measurements.observe(context.into(i64).?.*, .{});
         }
     };
 
@@ -645,9 +643,9 @@ test "metric reader exports observable counter totals" {
 
         const meter = try mp.getMeter(.{ .name = "my-meter" });
         var total: i64 = 0;
-        var callbacks = [_]AsyncInstrument.ObserveMeasures{observer.observeTotal};
-        _ = try meter.createObservableCounter(.{ .name = "cpu-time" }, .from(&total), &callbacks);
-        _ = try meter.createObservableUpDownCounter(.{ .name = "queue-size" }, .from(&total), &callbacks);
+        var callbacks = [_]AsyncInstrument.ObserveMeasures(i64){observer.observeTotal};
+        _ = try meter.createObservableCounter(i64, .{ .name = "cpu-time" }, .from(&total), &callbacks);
+        _ = try meter.createObservableUpDownCounter(i64, .{ .name = "queue-size" }, .from(&total), &callbacks);
 
         var previous_counter_time: u64 = 0;
         for (totals, case[1], case[2], 0..) |observed, want_counter, want_updown, i| {

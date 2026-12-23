@@ -1167,14 +1167,22 @@ const HTTPClient = struct {
     // is on ConnectTcpOptions and is never forwarded to the connect call,
     // so the deadline has to be imposed from outside.
     fn fetchBounded(self: *Self, opts: http.Client.FetchOptions) !http.Client.FetchResult {
-        if (self.config.timeout_sec == 0) {
-            return self.client.fetch(opts);
+        return fetchWithTimeout(&self.client, self.config.timeout_sec, opts);
+    }
+
+    fn fetchWithTimeout(
+        client: *http.Client,
+        timeout_sec: u64,
+        opts: http.Client.FetchOptions,
+    ) !http.Client.FetchResult {
+        if (timeout_sec == 0) {
+            return client.fetch(opts);
         }
         return timeout.callTimeout(
-            self.client.io,
-            self.config.timeout_sec * std.time.ms_per_s,
+            client.io,
+            timeout_sec * std.time.ms_per_s,
             http.Client.fetch,
-            .{ &self.client, opts },
+            .{ client, opts },
         );
     }
 
@@ -1240,6 +1248,7 @@ const HTTPClient = struct {
                         retry_allocator,
                         self.client.io,
                         self.config.retryConfig,
+                        self.config.timeout_sec,
                         certificate_file,
                         cloned_req,
                     });
@@ -1261,6 +1270,7 @@ const HTTPClient = struct {
         allocator: std.mem.Allocator,
         io: std.Io,
         retry_config: ExpBackoffconfig,
+        timeout_sec: u64,
         certificate_file: ?[]const u8,
         req_opts: http.Client.FetchOptions,
     ) void {
@@ -1268,34 +1278,27 @@ const HTTPClient = struct {
         defer if (certificate_file) |f| allocator.free(f);
 
         var retry_count: u32 = 0;
-        while (retry_count < retry_config.max_retries) {
-            defer retry_count += 1;
-
+        while (retry_count < retry_config.max_retries) : (retry_count += 1) {
             var client = newClient(allocator, io, certificate_file) catch |err| {
                 log.err("transport (retry): failed to initialize retry HTTP client: {}", .{err});
                 return;
             };
-            const response = client.fetch(req_opts) catch |err| {
+            const response = fetchWithTimeout(&client, timeout_sec, req_opts) catch |err| {
                 client.deinit();
                 log.err("transport (retry): error connecting to server: {}", .{err});
+                if (retry_count + 1 < retry_config.max_retries) {
+                    sleepBackoff(io, retry_config, retry_count);
+                }
                 continue;
             };
             client.deinit();
 
             switch (response.status) {
-                .ok, .accepted => {
-                    return;
-                },
+                .ok, .accepted => return,
                 .too_many_requests, .bad_gateway, .service_unavailable, .gateway_timeout => {
-                    // This retry runs in a dedicated OS thread (see retryRequest spawn above).
-                    // For Io.Evented users, the spawned thread still blocks the OS thread,
-                    // which is less efficient than an evented delay but correct.
-                    std.Io.sleep(io, .fromNanoseconds(std.time.ns_per_ms * calculateDelayMillisec(
-                        io,
-                        retry_config.base_delay_ms,
-                        retry_config.max_delay_ms,
-                        retry_count,
-                    )), .awake) catch {};
+                    if (retry_count + 1 < retry_config.max_retries) {
+                        sleepBackoff(io, retry_config, retry_count);
+                    }
                     continue;
                 },
                 else => |status| {
@@ -1306,13 +1309,46 @@ const HTTPClient = struct {
         }
     }
 
+    fn sleepBackoff(io: std.Io, retry_config: ExpBackoffconfig, attempt: u32) void {
+        // This retry runs in a dedicated OS thread (see retryRequest spawn above).
+        // For Io.Evented users, the spawned thread still blocks the OS thread,
+        // which is less efficient than an evented delay but correct.
+        const delay_ms = calculateDelayMillisec(
+            io,
+            retry_config.base_delay_ms,
+            retry_config.max_delay_ms,
+            attempt,
+        );
+        std.Io.sleep(io, .fromNanoseconds(@as(i96, delay_ms) * std.time.ns_per_ms), .awake) catch {};
+    }
+
     fn cloneFetchOptions(allocator: std.mem.Allocator, opts: http.Client.FetchOptions) !http.Client.FetchOptions {
         var cloned = opts;
-        cloned.location = .{ .url = try allocator.dupe(u8, opts.location.url) };
-        if (opts.payload) |payload| {
-            cloned.payload = try allocator.dupe(u8, payload);
+        const url = try allocator.dupe(u8, opts.location.url);
+        errdefer allocator.free(url);
+        cloned.location = .{ .url = url };
+
+        const payload = if (opts.payload) |p| try allocator.dupe(u8, p) else null;
+        errdefer if (payload) |p| allocator.free(p);
+        cloned.payload = payload;
+
+        const headers = try allocator.alloc(http.Header, opts.extra_headers.len);
+        var duped_count: usize = 0;
+        errdefer {
+            for (headers[0..duped_count]) |h| {
+                allocator.free(h.name);
+                allocator.free(h.value);
+            }
+            allocator.free(headers);
         }
-        cloned.extra_headers = try allocator.dupe(http.Header, opts.extra_headers);
+        for (opts.extra_headers, 0..) |h, i| {
+            const name = try allocator.dupe(u8, h.name);
+            errdefer allocator.free(name);
+            const value = try allocator.dupe(u8, h.value);
+            headers[i] = .{ .name = name, .value = value };
+            duped_count += 1;
+        }
+        cloned.extra_headers = headers;
 
         return cloned;
     }
@@ -1322,19 +1358,24 @@ const HTTPClient = struct {
         if (req.payload) |payload| {
             allocator.free(payload);
         }
+        for (req.extra_headers) |h| {
+            allocator.free(h.name);
+            allocator.free(h.value);
+        }
         allocator.free(req.extra_headers);
     }
 };
 
 fn calculateDelayMillisec(io: std.Io, base_delay_ms: u64, max_delay_ms: u64, attempt: u32) u64 {
     // Exponential backoff with jitter: delay = min(max_delay, base * 2^attempt) + random(0, 10%)
-    const delay: u64 = @min(
-        max_delay_ms,
-        base_delay_ms * std.math.pow(u64, 2, attempt),
-    );
+    const uncapped: u64 = if (attempt >= 64)
+        std.math.maxInt(u64)
+    else
+        base_delay_ms *| (@as(u64, 1) << @intCast(attempt));
+    const delay: u64 = @min(max_delay_ms, uncapped);
     var prng = std.Random.DefaultPrng.init(@bitCast(std.Io.Clock.real.now(io).toSeconds()));
-    const jitter = prng.random().intRangeAtMost(u64, 0, @intCast(@divTrunc(delay, 10)));
-    return delay + jitter;
+    const jitter = prng.random().intRangeAtMost(u64, 0, @divTrunc(delay, 10));
+    return delay +| jitter;
 }
 
 // Parses the key-value, comma separated list of headers from the config.
@@ -1716,4 +1757,85 @@ test "exemplar/otlp JSON exports hexadecimal IDs and original measurement values
     const attribute = sample.object.get("filteredAttributes").?.array.items[0];
     try std.testing.expectEqualStrings("request_id", attribute.object.get("key").?.string);
     try std.testing.expectEqualStrings("abc", attribute.object.get("value").?.object.get("stringValue").?.string);
+}
+
+test "otlp cloneFetchOptions deep-copies extra_headers and cleans up on OOM" {
+    const allocator = std.testing.allocator;
+
+    const url_buf = try allocator.dupe(u8, "http://127.0.0.1:4318/v1/traces");
+    defer allocator.free(url_buf);
+    const payload_buf = try allocator.dupe(u8, "payload-bytes");
+    defer allocator.free(payload_buf);
+    const hdr_name = try allocator.dupe(u8, "authorization");
+    defer allocator.free(hdr_name);
+    const hdr_val = try allocator.dupe(u8, "Bearer secret-token");
+    defer allocator.free(hdr_val);
+    var headers = [_]http.Header{.{ .name = hdr_name, .value = hdr_val }};
+
+    const opts = http.Client.FetchOptions{
+        .location = .{ .url = url_buf },
+        .method = .POST,
+        .payload = payload_buf,
+        .extra_headers = &headers,
+    };
+
+    const Test = struct {
+        fn run(alloc: std.mem.Allocator, src: http.Client.FetchOptions) !void {
+            const cloned = try HTTPClient.cloneFetchOptions(alloc, src);
+            defer HTTPClient.freeFetchOptions(alloc, cloned);
+            try std.testing.expectEqualStrings(src.location.url, cloned.location.url);
+            try std.testing.expectEqualStrings(src.payload.?, cloned.payload.?);
+            try std.testing.expectEqual(@as(usize, 1), cloned.extra_headers.len);
+            try std.testing.expectEqualStrings("authorization", cloned.extra_headers[0].name);
+            try std.testing.expectEqualStrings("Bearer secret-token", cloned.extra_headers[0].value);
+            try std.testing.expect(cloned.extra_headers[0].name.ptr != src.extra_headers[0].name.ptr);
+            try std.testing.expect(cloned.extra_headers[0].value.ptr != src.extra_headers[0].value.ptr);
+        }
+    };
+
+    try std.testing.checkAllAllocationFailures(allocator, Test.run, .{opts});
+}
+
+test "otlp calculateDelayMillisec saturates without overflow on large attempts" {
+    const io = std.testing.io;
+    for ([_]u32{ 0, 1, 54, 64, 1000 }) |attempt| {
+        const delay = calculateDelayMillisec(io, 1000, 5000, attempt);
+        try std.testing.expect(delay <= 5500);
+    }
+    const max_delay = calculateDelayMillisec(io, 1000, std.math.maxInt(u64), 100);
+    try std.testing.expectEqual(std.math.maxInt(u64), max_delay);
+}
+
+test "otlp retryRequest sleeps backoff on connection error" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    // Bind and immediately close a localhost listener to obtain an unused port.
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = try addr.listen(io, .{ .reuse_address = true });
+    const port = server.socket.address.getPort();
+    server.deinit(io);
+
+    const url = try allocator.print("http://127.0.0.1:{d}/v1/metrics", .{port});
+    defer allocator.free(url);
+
+    const src_opts = http.Client.FetchOptions{
+        .location = .{ .url = url },
+        .method = .POST,
+        .payload = "body",
+    };
+    const cloned = try HTTPClient.cloneFetchOptions(allocator, src_opts);
+
+    const start_ns = std.Io.Clock.real.now(io).nanoseconds;
+    HTTPClient.retryRequest(
+        allocator,
+        io,
+        .{ .max_retries = 3, .base_delay_ms = 20, .max_delay_ms = 20 },
+        1,
+        null,
+        cloned,
+    );
+    const elapsed_ns = std.Io.Clock.real.now(io).nanoseconds - start_ns;
+    // 3 attempts -> 2 backoff sleeps of 20ms each (>= 40ms total).
+    try std.testing.expect(elapsed_ns >= 35 * std.time.ns_per_ms);
 }

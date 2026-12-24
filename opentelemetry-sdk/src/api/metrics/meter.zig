@@ -1301,8 +1301,7 @@ pub const AggregatedMetrics = struct {
                     attrs;
                 if (point.attributes) |original| {
                     if (point.attributes_owned) for (original) |attr| {
-                        allocator.free(attr.key);
-                        if (attr.value == .string) allocator.free(attr.value.string);
+                        attr.deinit(allocator);
                     };
                     allocator.free(original);
                 }

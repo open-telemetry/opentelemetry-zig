@@ -10,6 +10,7 @@ const semconv = @import("opentelemetry-semconv");
 const pbtrace = proto.trace_v1;
 const pbcollector_trace = proto.collector_trace_v1;
 const pbcommon = proto.common_v1;
+const otlp_attr = @import("../../otlp_attributes.zig");
 const pbresource = proto.resource_v1;
 
 const InstrumentationScope = @import("../../../scope.zig").InstrumentationScope;
@@ -129,7 +130,7 @@ pub const OTLPExporter = struct {
             if (scope_info.attributes) |attrs| {
                 try scope_attributes.ensureTotalCapacityPrecise(self.allocator, attrs.len);
                 for (attrs) |attr| {
-                    scope_attributes.appendAssumeCapacity(try attributeToOTLP(attr.key, attr.value));
+                    scope_attributes.appendAssumeCapacity(try attributeToOTLP(self.allocator, attr.key, attr.value));
                 }
             }
 
@@ -151,7 +152,7 @@ pub const OTLPExporter = struct {
             if (spans[0].resource) |attrs| {
                 try resource_attributes.ensureTotalCapacityPrecise(self.allocator, attrs.len);
                 for (attrs) |attr| {
-                    resource_attributes.appendAssumeCapacity(try attributeToOTLP(attr.key, attr.value));
+                    resource_attributes.appendAssumeCapacity(try attributeToOTLP(self.allocator, attr.key, attr.value));
                 }
             }
         }
@@ -177,14 +178,14 @@ pub const OTLPExporter = struct {
         for (request.resource_spans.items) |*resource_span| {
             // Clean up resource attributes
             if (resource_span.resource) |*resource| {
-                resource.attributes.deinit(self.allocator);
+                otlp_attr.deinitKeyValueList(self.allocator, &resource.attributes, false);
                 resource.entity_refs.deinit(self.allocator);
             }
 
             for (resource_span.scope_spans.items) |*scope_span| {
                 // Clean up scope attributes
                 if (scope_span.scope) |*scope| {
-                    scope.attributes.deinit(self.allocator);
+                    otlp_attr.deinitKeyValueList(self.allocator, &scope.attributes, false);
                 }
 
                 // Clean up spans
@@ -193,10 +194,10 @@ pub const OTLPExporter = struct {
                     self.allocator.free(span.span_id);
                     if (span.parent_span_id.len > 0) self.allocator.free(span.parent_span_id);
                     if (span.trace_state.len > 0) self.allocator.free(span.trace_state);
-                    span.attributes.deinit(self.allocator);
+                    otlp_attr.deinitKeyValueList(self.allocator, &span.attributes, false);
 
                     for (span.events.items) |*event| {
-                        event.attributes.deinit(self.allocator);
+                        otlp_attr.deinitKeyValueList(self.allocator, &event.attributes, false);
                     }
                     span.events.deinit(self.allocator);
 
@@ -204,7 +205,7 @@ pub const OTLPExporter = struct {
                         self.allocator.free(link.trace_id);
                         self.allocator.free(link.span_id);
                         if (link.trace_state.len > 0) self.allocator.free(link.trace_state);
-                        link.attributes.deinit(self.allocator);
+                        otlp_attr.deinitKeyValueList(self.allocator, &link.attributes, false);
                     }
                     span.links.deinit(self.allocator);
                 }
@@ -234,7 +235,7 @@ pub const OTLPExporter = struct {
         // Convert attributes
         var attributes: std.ArrayList(pbcommon.KeyValue) = try .initCapacity(allocator, span.attributes.keys().len);
         for (span.attributes.keys(), span.attributes.values()) |key, value| {
-            attributes.appendAssumeCapacity(try attributeToOTLP(key, value));
+            attributes.appendAssumeCapacity(try attributeToOTLP(allocator, key, value));
         }
 
         // Convert events
@@ -242,7 +243,7 @@ pub const OTLPExporter = struct {
         for (span.events.items) |event| {
             var event_attributes: std.ArrayList(pbcommon.KeyValue) = try .initCapacity(allocator, event.attributes.keys().len);
             for (event.attributes.keys(), event.attributes.values()) |key, value| {
-                event_attributes.appendAssumeCapacity(try attributeToOTLP(key, value));
+                event_attributes.appendAssumeCapacity(try attributeToOTLP(allocator, key, value));
             }
 
             events.appendAssumeCapacity(pbtrace.Span.Event{
@@ -258,7 +259,7 @@ pub const OTLPExporter = struct {
         for (span.links.items) |link| {
             var link_attributes: std.ArrayList(pbcommon.KeyValue) = try .initCapacity(allocator, link.attributes.keys().len);
             for (link.attributes.keys(), link.attributes.values()) |key, value| {
-                link_attributes.appendAssumeCapacity(try attributeToOTLP(key, value));
+                link_attributes.appendAssumeCapacity(try attributeToOTLP(allocator, key, value));
             }
 
             const link_trace_id = link.span_context.trace_id.toBinary();
@@ -308,19 +309,10 @@ pub const OTLPExporter = struct {
         };
     }
 
-    fn attributeToOTLP(key: []const u8, value: attribute.AttributeValue) !pbcommon.KeyValue {
-        const any_value = switch (value) {
-            .string => |v| pbcommon.AnyValue{ .value = .{ .string_value = (v) } },
-            .bool => |v| pbcommon.AnyValue{ .value = .{ .bool_value = v } },
-            .int => |v| pbcommon.AnyValue{ .value = .{ .int_value = v } },
-            .double => |v| pbcommon.AnyValue{ .value = .{ .double_value = v } },
-            .baggage => unreachable, // Baggage is not a regular attribute
-        };
-
-        return pbcommon.KeyValue{
-            .key = (key),
-            .value = any_value,
-        };
+    fn attributeToOTLP(allocator: std.mem.Allocator, key: []const u8, value: attribute.AttributeValue) !pbcommon.KeyValue {
+        // Scalars are borrowed from the source attribute; only the ArrayLists for
+        // composite values are allocated, and freed in cleanupRequest.
+        return otlp_attr.keyValue(allocator, key, value, false);
     }
 };
 

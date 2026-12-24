@@ -9,6 +9,7 @@ const semconv = @import("opentelemetry-semconv");
 const pblogs = proto.logs_v1;
 const pbcollector_logs = proto.collector_logs_v1;
 const pbcommon = proto.common_v1;
+const otlp_attr = @import("../../otlp_attributes.zig");
 const pbresource = proto.resource_v1;
 
 const InstrumentationScope = @import("../../../scope.zig").InstrumentationScope;
@@ -141,7 +142,7 @@ pub const OTLPExporter = struct {
             if (scope_info.attributes) |attrs| {
                 try scope_attributes.ensureTotalCapacityPrecise(self.allocator, attrs.len);
                 for (attrs) |attr| {
-                    scope_attributes.appendAssumeCapacity(try attributeToOTLP(attr.key, attr.value));
+                    scope_attributes.appendAssumeCapacity(try attributeToOTLP(self.allocator, attr.key, attr.value));
                 }
             }
 
@@ -164,7 +165,7 @@ pub const OTLPExporter = struct {
             if (log_records[0].resource) |attrs| {
                 try resource_attributes.ensureTotalCapacityPrecise(self.allocator, attrs.len);
                 for (attrs) |attr| {
-                    resource_attributes.appendAssumeCapacity(try attributeToOTLP(attr.key, attr.value));
+                    resource_attributes.appendAssumeCapacity(try attributeToOTLP(self.allocator, attr.key, attr.value));
                 }
             }
         }
@@ -191,28 +192,23 @@ pub const OTLPExporter = struct {
         for (request.resource_logs.items) |*resource_log| {
             // Clean up resource attributes
             if (resource_log.resource) |*resource| {
-                resource.attributes.deinit(self.allocator);
+                otlp_attr.deinitKeyValueList(self.allocator, &resource.attributes, false);
                 resource.entity_refs.deinit(self.allocator);
             }
 
             for (resource_log.scope_logs.items) |*scope_log| {
                 // Clean up scope attributes
                 if (scope_log.scope) |*scope| {
-                    scope.attributes.deinit(self.allocator);
+                    otlp_attr.deinitKeyValueList(self.allocator, &scope.attributes, false);
                 }
 
                 // Clean up log records
                 for (scope_log.log_records.items) |*log_record| {
                     // Clean up log record attributes
-                    log_record.attributes.deinit(self.allocator);
+                    otlp_attr.deinitKeyValueList(self.allocator, &log_record.attributes, false);
                     if (log_record.trace_id.len > 0) self.allocator.free(log_record.trace_id);
                     if (log_record.span_id.len > 0) self.allocator.free(log_record.span_id);
-                    if (log_record.body) |*b| {
-                        if (b.value) |*v| switch (v.*) {
-                            .kvlist_value => |*kv| kv.values.deinit(self.allocator),
-                            else => {},
-                        };
-                    }
+                    if (log_record.body) |*b| otlp_attr.deinitAnyValue(self.allocator, b, false);
                 }
                 scope_log.log_records.deinit(self.allocator);
             }
@@ -226,13 +222,13 @@ pub const OTLPExporter = struct {
         const location_count: usize = if (log_record.location != null) 4 else 0;
         var attributes: std.ArrayList(pbcommon.KeyValue) = try .initCapacity(self.allocator, log_record.attributes.len + location_count);
         for (log_record.attributes) |attr| {
-            attributes.appendAssumeCapacity(try attributeToOTLP(attr.key, attr.value));
+            attributes.appendAssumeCapacity(try attributeToOTLP(self.allocator, attr.key, attr.value));
         }
         if (log_record.location) |loc| {
-            attributes.appendAssumeCapacity(try attributeToOTLP(semconv.attribute.code_file_path.name, .{ .string = loc.file }));
-            attributes.appendAssumeCapacity(try attributeToOTLP(semconv.attribute.code_function_name.name, .{ .string = loc.fn_name }));
-            attributes.appendAssumeCapacity(try attributeToOTLP(semconv.attribute.code_line_number.name, .{ .int = @intCast(loc.line) }));
-            attributes.appendAssumeCapacity(try attributeToOTLP(semconv.attribute.code_column_number.name, .{ .int = @intCast(loc.column) }));
+            attributes.appendAssumeCapacity(try attributeToOTLP(self.allocator, semconv.attribute.code_file_path.name, .{ .string = loc.file }));
+            attributes.appendAssumeCapacity(try attributeToOTLP(self.allocator, semconv.attribute.code_function_name.name, .{ .string = loc.fn_name }));
+            attributes.appendAssumeCapacity(try attributeToOTLP(self.allocator, semconv.attribute.code_line_number.name, .{ .int = @intCast(loc.line) }));
+            attributes.appendAssumeCapacity(try attributeToOTLP(self.allocator, semconv.attribute.code_column_number.name, .{ .int = @intCast(loc.column) }));
         }
 
         // trace_id and span_id are protobuf `bytes` fields.
@@ -255,7 +251,7 @@ pub const OTLPExporter = struct {
             .structured => |kvs| blk: {
                 var kvlist: std.ArrayList(pbcommon.KeyValue) = try .initCapacity(self.allocator, kvs.len);
                 for (kvs) |attr| {
-                    kvlist.appendAssumeCapacity(try attributeToOTLP(attr.key, attr.value));
+                    kvlist.appendAssumeCapacity(try attributeToOTLP(self.allocator, attr.key, attr.value));
                 }
                 break :blk pbcommon.AnyValue{ .value = .{ .kvlist_value = .{ .values = kvlist } } };
             },
@@ -292,19 +288,10 @@ pub const OTLPExporter = struct {
         };
     }
 
-    fn attributeToOTLP(key: []const u8, value: attribute.AttributeValue) !pbcommon.KeyValue {
-        const any_value: ?pbcommon.AnyValue = switch (value) {
-            .string => |v| .{ .value = .{ .string_value = (v) } },
-            .bool => |v| .{ .value = .{ .bool_value = v } },
-            .int => |v| .{ .value = .{ .int_value = v } },
-            .double => |v| .{ .value = .{ .double_value = v } },
-            .baggage => unreachable, // Baggage is not a regular attribute
-        };
-
-        return .{
-            .key = (key),
-            .value = any_value,
-        };
+    fn attributeToOTLP(allocator: std.mem.Allocator, key: []const u8, value: attribute.AttributeValue) !pbcommon.KeyValue {
+        // Scalars are borrowed from the source attribute; only the ArrayLists for
+        // composite values are allocated, and freed in cleanupRequest.
+        return otlp_attr.keyValue(allocator, key, value, false);
     }
 };
 
@@ -369,31 +356,30 @@ test "Severity number to OTLP enum mapping" {
 
 test "Attribute to OTLP conversion" {
     const allocator = std.testing.allocator;
-    _ = allocator;
 
     // Test string attribute
-    const string_kv = try OTLPExporter.attributeToOTLP("key", attribute.AttributeValue{ .string = "value" });
+    const string_kv = try OTLPExporter.attributeToOTLP(allocator, "key", attribute.AttributeValue{ .string = "value" });
     try std.testing.expectEqualStrings("key", string_kv.key);
     try std.testing.expect(string_kv.value != null);
     const string_value = string_kv.value.?;
     try std.testing.expectEqualStrings("value", string_value.value.?.string_value);
 
     // Test bool attribute
-    const bool_kv = try OTLPExporter.attributeToOTLP("flag", attribute.AttributeValue{ .bool = true });
+    const bool_kv = try OTLPExporter.attributeToOTLP(allocator, "flag", attribute.AttributeValue{ .bool = true });
     try std.testing.expectEqualStrings("flag", bool_kv.key);
     try std.testing.expect(bool_kv.value != null);
     const bool_value = bool_kv.value.?;
     try std.testing.expectEqual(true, bool_value.value.?.bool_value);
 
     // Test int attribute
-    const int_kv = try OTLPExporter.attributeToOTLP("count", attribute.AttributeValue{ .int = 42 });
+    const int_kv = try OTLPExporter.attributeToOTLP(allocator, "count", attribute.AttributeValue{ .int = 42 });
     try std.testing.expectEqualStrings("count", int_kv.key);
     try std.testing.expect(int_kv.value != null);
     const int_value = int_kv.value.?;
     try std.testing.expectEqual(@as(i64, 42), int_value.value.?.int_value);
 
     // Test double attribute
-    const double_kv = try OTLPExporter.attributeToOTLP("ratio", attribute.AttributeValue{ .double = 3.14 });
+    const double_kv = try OTLPExporter.attributeToOTLP(allocator, "ratio", attribute.AttributeValue{ .double = 3.14 });
     try std.testing.expectEqualStrings("ratio", double_kv.key);
     try std.testing.expect(double_kv.value != null);
     const double_value = double_kv.value.?;

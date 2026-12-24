@@ -15,8 +15,21 @@
 //! ```
 const std = @import("std");
 
-const attributes = @import("../../attributes.zig");
-const AttributeValue = attributes.AttributeValue;
+const Baggage = @import("../baggage.zig").Baggage;
+
+/// A value stored in a `Context`.
+///
+/// Context entries are request-scoped cross-cutting values (serialized span
+/// context fields, baggage, ...). This is deliberately separate from
+/// `attributes.AttributeValue`: baggage lives only in a Context, and attribute
+/// values must not be able to hold it.
+pub const ContextValue = union(enum) {
+    bool: bool,
+    string: []const u8,
+    int: i64,
+    double: f64,
+    baggage: Baggage,
+};
 
 /// Compile-time key ID generator for creating unique IDs during compilation.
 ///
@@ -115,7 +128,7 @@ pub fn Key(comptime name: []const u8) ContextKey {
 }
 
 /// Internal hash map type for storing context entries efficiently.
-const EntryMap = std.HashMapUnmanaged(ContextKey, AttributeValue, ContextKey.HashContext, std.hash_map.default_max_load_percentage);
+const EntryMap = std.HashMapUnmanaged(ContextKey, ContextValue, ContextKey.HashContext, std.hash_map.default_max_load_percentage);
 
 /// Immutable context container that stores key-value pairs.
 ///
@@ -157,8 +170,8 @@ pub const Context = struct {
     /// - `key`: The ContextKey to look up
     ///
     /// ## Returns
-    /// The AttributeValue associated with the key, or null if not found.
-    pub fn getValue(self: Self, key: ContextKey) ?AttributeValue {
+    /// The ContextValue associated with the key, or null if not found.
+    pub fn getValue(self: Self, key: ContextKey) ?ContextValue {
         const entries = self.entries orelse return null;
         return entries.get(key);
     }
@@ -172,7 +185,7 @@ pub const Context = struct {
     /// ## Parameters
     /// - `allocator`: Memory allocator for the new context
     /// - `key`: The ContextKey to associate with the value
-    /// - `value`: The AttributeValue to store
+    /// - `value`: The ContextValue to store
     ///
     /// ## Returns
     /// A new Context instance containing the additional entry.
@@ -182,7 +195,7 @@ pub const Context = struct {
     ///
     /// ## Memory Management
     /// The returned context must be cleaned up with `deinit()` to prevent leaks.
-    pub fn setValue(self: Self, allocator: std.mem.Allocator, key: ContextKey, value: AttributeValue) !Self {
+    pub fn setValue(self: Self, allocator: std.mem.Allocator, key: ContextKey, value: ContextValue) !Self {
         const new_map_ptr = try allocator.create(EntryMap);
         if (self.entries) |existing| {
             new_map_ptr.* = try existing.clone(allocator);

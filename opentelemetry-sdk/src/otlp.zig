@@ -1315,23 +1315,21 @@ const HTTPClient = struct {
         }
         errdefer if (cloned.payload) |payload| allocator.free(payload);
 
-        const headers = try allocator.alloc(http.Header, opts.extra_headers.len);
-        var cloned_count: usize = 0;
+        var headers = try std.ArrayList(http.Header).initCapacity(allocator, opts.extra_headers.len);
         errdefer {
-            for (headers[0..cloned_count]) |header| {
+            for (headers.items) |header| {
                 allocator.free(header.name);
                 allocator.free(header.value);
             }
-            allocator.free(headers);
+            headers.deinit(allocator);
         }
-        for (opts.extra_headers, headers) |src, *dst| {
+        for (opts.extra_headers) |src| {
             const name = try allocator.dupe(u8, src.name);
             errdefer allocator.free(name);
             const value = try allocator.dupe(u8, src.value);
-            dst.* = .{ .name = name, .value = value };
-            cloned_count += 1;
+            headers.appendAssumeCapacity(.{ .name = name, .value = value });
         }
-        cloned.extra_headers = headers;
+        cloned.extra_headers = try headers.toOwnedSlice(allocator);
 
         return cloned;
     }

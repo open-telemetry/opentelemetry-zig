@@ -66,16 +66,21 @@ const detected_attributes = [_]Detected{
 pub fn buildFromConfig(allocator: std.mem.Allocator, config: *const Configuration) ![]Attribute {
     const has_service_name = config.service_name != null;
 
-    // `parseResourceAttributes` reserves its own capacity, so this only covers
-    // the service.name entry below: its append then cannot fail and orphan a
-    // duped attribute.
-    var attributes: std.ArrayList(Attribute) = try .initCapacity(allocator, @intFromBool(has_service_name));
+    // Reserve the whole upper bound up front, in a single allocation: the
+    // service.name entry, at most one attribute per OTEL_RESOURCE_ATTRIBUTES
+    // entry, and every detected attribute. This keeps the appends below
+    // infallible (so a duped attribute is never orphaned mid-append) and avoids
+    // intermediate growth reallocations, whose in-place behaviour otherwise
+    // depends on allocator state.
+    const resource_attributes_cap = if (config.resource_attributes) |attrs_str|
+        std.mem.countScalar(u8, attrs_str, ',') + 1
+    else
+        0;
+    const capacity = @as(usize, @intFromBool(has_service_name)) + resource_attributes_cap + detected_attributes.len;
+    var attributes: std.ArrayList(Attribute) = try .initCapacity(allocator, capacity);
     errdefer {
         for (attributes.items) |attr| {
-            allocator.free(attr.key);
-            if (attr.value == .string) {
-                allocator.free(attr.value.string);
-            }
+            attr.deinit(allocator);
         }
         attributes.deinit(allocator);
     }
@@ -166,10 +171,7 @@ pub fn validResourceAttributes(attrs_str: []const u8) bool {
 /// Free resource attributes
 pub fn freeResource(allocator: std.mem.Allocator, resource: []const Attribute) void {
     for (resource) |attr| {
-        allocator.free(attr.key);
-        if (attr.value == .string) {
-            allocator.free(attr.value.string);
-        }
+        attr.deinit(allocator);
     }
     allocator.free(resource);
 }
@@ -192,10 +194,7 @@ pub fn mergeResources(
     var merged: std.ArrayList(Attribute) = try .initCapacity(allocator, res1.len + res2.len);
     errdefer {
         for (merged.items) |attr| {
-            allocator.free(attr.key);
-            if (attr.value == .string) {
-                allocator.free(attr.value.string);
-            }
+            attr.deinit(allocator);
         }
         merged.deinit(allocator);
     }

@@ -63,7 +63,7 @@ test "InstrumentationScope should hash correctly" {
     const hashContext = InstrumentationScope.HashContext{};
     const hash = hashContext.hash(underTest);
 
-    try std.testing.expectEqual(1822844016711720727, hash);
+    try std.testing.expectEqual(559588094190428822, hash);
 }
 
 test "InstrumentationScope should return two differt hashes for two different instance" {

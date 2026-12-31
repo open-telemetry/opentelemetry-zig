@@ -3,170 +3,24 @@
 
 const std = @import("std");
 
+const api = @import("../../api/metrics/exemplar.zig");
 const attribute_types = @import("../../attributes.zig");
 const Attribute = attribute_types.Attribute;
 const Attributes = attribute_types.Attributes;
 const trace = @import("../../api/trace.zig");
 const context = @import("../../api/context.zig");
-pub const ExemplarFilter = @import("../config.zig").MetricsConfig.ExemplarFilter;
 
-/// An owned snapshot of a measurement. Raw candidates contain all attributes;
-/// collected exemplars contain only attributes absent from their metric point.
-pub const Exemplar = struct {
-    value: union(enum) { int: i64, double: f64 },
-    time_ns: u64,
-    trace_id: ?[16]u8 = null,
-    span_id: ?[8]u8 = null,
-    filtered_attributes: []Attribute = &.{},
-
-    pub fn capture(comptime T: type, allocator: std.mem.Allocator, io: std.Io, value: T, attributes: ?[]const Attribute, filter: ExemplarFilter) !?Exemplar {
-        if (filter == .always_off) return null;
-        var ids: ?struct { trace_id: [16]u8, span_id: [8]u8, sampled: bool } = null;
-        if (trace.extractSpanContext(context.getCurrentContext())) |sc| {
-            var state = sc.trace_state;
-            defer state.deinit();
-            if (sc.isValid()) ids = .{
-                .trace_id = sc.trace_id.value,
-                .span_id = sc.span_id.value,
-                .sampled = sc.trace_flags.isSampled(),
-            };
-        }
-        if (filter == .trace_based and (ids == null or !ids.?.sampled)) return null;
-        const time_ns: u64 = @intCast(std.Io.Clock.real.now(io).nanoseconds);
-        return .{
-            .value = switch (@typeInfo(T)) {
-                .int => .{ .int = @intCast(value) },
-                .float => .{ .double = @floatCast(value) },
-                else => @compileError("Exemplars require an integer or floating-point measurement"),
-            },
-            .time_ns = time_ns,
-            .trace_id = if (ids) |id| id.trace_id else null,
-            .span_id = if (ids) |id| id.span_id else null,
-            .filtered_attributes = try copyAttributes(allocator, attributes orelse &.{}),
-        };
-    }
-
-    pub fn deepCopy(self: Exemplar, allocator: std.mem.Allocator) !Exemplar {
-        var copy = self;
-        copy.filtered_attributes = try copyAttributes(allocator, self.filtered_attributes);
-        return copy;
-    }
-
-    pub fn deinit(self: *Exemplar, allocator: std.mem.Allocator) void {
-        for (self.filtered_attributes) |attr| freeAttribute(allocator, attr);
-        allocator.free(self.filtered_attributes);
-        self.filtered_attributes = &.{};
-    }
-
-    pub fn deinitList(allocator: std.mem.Allocator, samples: []Exemplar) void {
-        for (samples) |*sample| sample.deinit(allocator);
-        allocator.free(samples);
-    }
-
-    pub fn copyAttributes(allocator: std.mem.Allocator, attributes: []const Attribute) ![]Attribute {
-        const copy = try allocator.alloc(Attribute, attributes.len);
-        var initialized: usize = 0;
-        errdefer {
-            for (copy[0..initialized]) |attr| freeAttribute(allocator, attr);
-            allocator.free(copy);
-        }
-        for (attributes, 0..) |attr, i| {
-            copy[i] = try Attribute.dupe(allocator, attr);
-            initialized += 1;
-        }
-        return copy;
-    }
-
-    /// Remove attributes already carried by the associated timeseries.
-    pub fn retainFilteredAttributes(self: *Exemplar, allocator: std.mem.Allocator, point_attributes: ?[]const Attribute) !void {
-        const retained = point_attributes orelse return;
-        var count: usize = 0;
-        for (self.filtered_attributes) |attr| {
-            if (!containsKey(retained, attr.key)) count += 1;
-        }
-        const filtered = try allocator.alloc(Attribute, count);
-        var index: usize = 0;
-        for (self.filtered_attributes) |attr| {
-            if (containsKey(retained, attr.key)) {
-                freeAttribute(allocator, attr);
-            } else {
-                filtered[index] = attr;
-                index += 1;
-            }
-        }
-        allocator.free(self.filtered_attributes);
-        self.filtered_attributes = filtered;
-    }
-};
+pub const Exemplar = api.Exemplar;
+pub const ExemplarFilter = api.ExemplarFilter;
+pub const ExemplarReservoir = api.ExemplarReservoir;
+pub const ReservoirOptions = api.ReservoirOptions;
+pub const ReservoirFactory = api.ReservoirFactory;
+pub const copyList = api.copyList;
 
 fn freeAttribute(allocator: std.mem.Allocator, attr: Attribute) void {
     allocator.free(attr.key);
     if (attr.value == .string) allocator.free(attr.value.string);
 }
-
-fn containsKey(attributes: []const Attribute, key: []const u8) bool {
-    for (attributes) |attr| if (std.mem.eql(u8, attr.key, key)) return true;
-    return false;
-}
-
-/// Implementations own their sampled payloads and allocate collected slices with
-/// the factory allocator. Methods must be safe for concurrent calls. A successful
-/// collect transfers ownership and resets the collection; reset discards pending
-/// samples without allocating, including after a failed collection.
-pub const ExemplarReservoir = union(enum) {
-    fixed_size: *BuiltinReservoir,
-    aligned: *BuiltinReservoir,
-    custom: Custom,
-
-    /// User extensions remain open-ended; built-ins use direct method calls.
-    pub const Custom = struct {
-        context: *anyopaque,
-        vtable: *const VTable,
-    };
-    pub const VTable = struct {
-        offer: *const fn (*anyopaque, *const Exemplar) anyerror!void,
-        collect: *const fn (*anyopaque) anyerror![]Exemplar,
-        reset: *const fn (*anyopaque) void,
-        deinit: *const fn (*anyopaque) void,
-    };
-
-    pub fn offer(self: ExemplarReservoir, sample: *const Exemplar) !void {
-        return switch (self) {
-            .fixed_size => |state| state.offer(false, sample),
-            .aligned => |state| state.offer(true, sample),
-            .custom => |state| state.vtable.offer(state.context, sample),
-        };
-    }
-    pub fn collect(self: ExemplarReservoir) ![]Exemplar {
-        return switch (self) {
-            .fixed_size, .aligned => |state| state.collect(),
-            .custom => |state| state.vtable.collect(state.context),
-        };
-    }
-    pub fn reset(self: ExemplarReservoir) void {
-        switch (self) {
-            .fixed_size, .aligned => |state| state.reset(),
-            .custom => |state| state.vtable.reset(state.context),
-        }
-    }
-    pub fn deinit(self: ExemplarReservoir) void {
-        switch (self) {
-            .fixed_size, .aligned => |state| state.deinit(),
-            .custom => |state| state.vtable.deinit(state.context),
-        }
-    }
-};
-
-pub const ReservoirOptions = union(enum) {
-    fixed_size: usize,
-    aligned: []const f64,
-
-    pub fn create(self: ReservoirOptions, allocator: std.mem.Allocator, io: std.Io) !ExemplarReservoir {
-        return BuiltinReservoir.init(allocator, io, self);
-    }
-};
-
-pub const ReservoirFactory = *const fn (std.mem.Allocator, std.Io, ReservoirOptions) anyerror!ExemplarReservoir;
 
 pub const SimpleFixedSizeExemplarReservoir = struct {
     pub fn init(allocator: std.mem.Allocator, io: std.Io, size: usize) !ExemplarReservoir {
@@ -182,6 +36,7 @@ pub const AlignedHistogramBucketExemplarReservoir = struct {
 
 const BuiltinReservoir = struct {
     allocator: std.mem.Allocator,
+    aligned: bool,
     io: std.Io,
     lock: std.Io.Mutex = .init,
     slots: []?Exemplar,
@@ -206,17 +61,14 @@ const BuiltinReservoir = struct {
         };
         var seed: u64 = undefined;
         io.random(std.mem.asBytes(&seed));
-        state.* = .{ .allocator = allocator, .io = io, .slots = slots, .bounds = bounds, .prng = std.Random.DefaultPrng.init(seed) };
-        return switch (options) {
-            .fixed_size => .{ .fixed_size = state },
-            .aligned => .{ .aligned = state },
-        };
+        state.* = .{ .allocator = allocator, .aligned = options == .aligned, .io = io, .slots = slots, .bounds = bounds, .prng = std.Random.DefaultPrng.init(seed) };
+        return .{ .context = state, .vtable = &builtin_vtable };
     }
 
-    fn offer(self: *BuiltinReservoir, comptime aligned: bool, sample: *const Exemplar) !void {
+    fn offer(self: *BuiltinReservoir, sample: *const Exemplar) !void {
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
-        const index = if (aligned) blk: {
+        const index = if (self.aligned) blk: {
             const bounds = self.bounds.?;
             const value = switch (sample.value) {
                 .int => |v| @as(f64, @floatFromInt(v)),
@@ -279,7 +131,37 @@ const BuiltinReservoir = struct {
         self.lock.unlock(self.io);
         self.allocator.destroy(self);
     }
+
+    const builtin_vtable = ExemplarReservoir.VTable{
+        .offer = builtinOffer,
+        .collect = builtinCollect,
+        .reset = builtinReset,
+        .deinit = builtinDeinit,
+    };
+
+    fn builtinOffer(ptr: *anyopaque, sample: *const Exemplar) !void {
+        const self: *BuiltinReservoir = @ptrCast(@alignCast(ptr));
+        return self.offer(sample);
+    }
+    fn builtinCollect(ptr: *anyopaque) ![]Exemplar {
+        const self: *BuiltinReservoir = @ptrCast(@alignCast(ptr));
+        return self.collect();
+    }
+    fn builtinReset(ptr: *anyopaque) void {
+        const self: *BuiltinReservoir = @ptrCast(@alignCast(ptr));
+        self.reset();
+    }
+    fn builtinDeinit(ptr: *anyopaque) void {
+        const self: *BuiltinReservoir = @ptrCast(@alignCast(ptr));
+        self.deinit();
+    }
 };
+
+/// Create a built-in reservoir for the given options. This is the SDK-side
+/// counterpart of the API-level `ReservoirOptions` data type.
+pub fn createReservoir(allocator: std.mem.Allocator, io: std.Io, options: ReservoirOptions) !ExemplarReservoir {
+    return BuiltinReservoir.init(allocator, io, options);
+}
 
 pub const StreamIdentity = struct {
     instrument_id: usize,
@@ -387,7 +269,7 @@ pub const Sampler = struct {
         const reservoir = if (key.factory) |factory|
             try factory(allocator, io, key.options)
         else
-            try key.options.create(allocator, io);
+            try createReservoir(allocator, io, key.options);
         errdefer reservoir.deinit();
         try self.reservoirs.putNoClobber(allocator, key, reservoir);
         return self.reservoirs.getPtr(lookup).?;
@@ -447,20 +329,6 @@ pub const Sampler = struct {
         }
     }
 };
-
-pub fn copyList(allocator: std.mem.Allocator, samples: []const Exemplar) ![]Exemplar {
-    const copied = try allocator.alloc(Exemplar, samples.len);
-    var initialized: usize = 0;
-    errdefer {
-        for (copied[0..initialized]) |*sample| sample.deinit(allocator);
-        allocator.free(copied);
-    }
-    for (samples, 0..) |sample, i| {
-        copied[i] = try sample.deepCopy(allocator);
-        initialized += 1;
-    }
-    return copied;
-}
 
 const AttributeSetContext = struct {
     pub fn hash(_: AttributeSetContext, attributes: ?[]Attribute) u64 {
@@ -546,7 +414,7 @@ test "exemplar fixed reservoir uniformly samples across a collection" {
     const allocator = std.testing.allocator;
     var reservoir = try SimpleFixedSizeExemplarReservoir.init(allocator, std.testing.io, 1);
     defer reservoir.deinit();
-    const state = reservoir.fixed_size;
+    const state: *BuiltinReservoir = @ptrCast(@alignCast(reservoir.context));
     state.prng = std.Random.DefaultPrng.init(123);
     var counts: [4]usize = @splat(0);
     for (0..1000) |_| {
@@ -750,13 +618,13 @@ test "exemplar custom extension keeps offer collect reset and ownership hooks" {
         reset_calls: usize = 0,
         fail_collect: bool = false,
         fn create(a: std.mem.Allocator, io: std.Io, options: ReservoirOptions) !ExemplarReservoir {
-            const inner = try options.create(a, io);
+            const inner = try createReservoir(a, io, options);
             const self = a.create(Self) catch |err| {
                 inner.deinit();
                 return err;
             };
             self.* = .{ .allocator = a, .inner = inner };
-            return .{ .custom = .{ .context = self, .vtable = &.{ .offer = offer, .collect = collect, .reset = reset, .deinit = deinit } } };
+            return .{ .context = self, .vtable = &.{ .offer = offer, .collect = collect, .reset = reset, .deinit = deinit } };
         }
         fn allocationFailure(a: std.mem.Allocator) !void {
             var sampler: Sampler = .{};
@@ -789,7 +657,7 @@ test "exemplar custom extension keeps offer collect reset and ownership hooks" {
     };
     const allocator = std.testing.allocator;
     const reservoir = try Custom.create(allocator, std.testing.io, .{ .fixed_size = 1 });
-    const state: *Custom = @ptrCast(@alignCast(reservoir.custom.context));
+    const state: *Custom = @ptrCast(@alignCast(reservoir.context));
     defer reservoir.deinit();
     const sample = Exemplar{ .value = .{ .int = 7 }, .time_ns = 100 };
     try reservoir.offer(&sample);
@@ -812,7 +680,7 @@ test "exemplar custom extension keeps offer collect reset and ownership hooks" {
     defer Exemplar.deinitList(allocator, output[0].exemplars);
     try sampler.attach(allocator, std.testing.io, .{ .instrument_id = 1 }, .{ .fixed_size = 1 }, Custom.create, &raw, &output);
     var entries = sampler.reservoirs.valueIterator();
-    const cached: *Custom = @ptrCast(@alignCast(entries.next().?.custom.context));
+    const cached: *Custom = @ptrCast(@alignCast(entries.next().?.context));
     cached.fail_collect = true;
     try std.testing.expectError(error.TestCollectionFailed, sampler.attach(allocator, std.testing.io, .{ .instrument_id = 1 }, .{ .fixed_size = 1 }, Custom.create, &raw, &output));
     try std.testing.expectEqual(@as(usize, 1), cached.reset_calls);

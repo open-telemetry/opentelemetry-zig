@@ -1,4 +1,5 @@
 test {
+    _ = @import("metrics/exemplar.zig");
     _ = @import("metrics/instrument.zig");
     _ = @import("metrics/async_instrument.zig");
     _ = @import("metrics/measurement.zig");

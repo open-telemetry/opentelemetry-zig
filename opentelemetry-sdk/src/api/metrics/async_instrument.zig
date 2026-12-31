@@ -2,7 +2,7 @@ const std = @import("std");
 
 const Kind = @import("instrument.zig").Kind;
 const MeasurementsData = @import("measurement.zig").MeasurementsData;
-const ExemplarFilter = @import("../../sdk/metrics/exemplar.zig").ExemplarFilter;
+const ExemplarFilter = @import("exemplar.zig").ExemplarFilter;
 
 const DataPoint = @import("measurement.zig").DataPoint;
 

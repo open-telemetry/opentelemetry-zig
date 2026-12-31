@@ -170,18 +170,7 @@ pub const MetricsConfig = struct {
         }
     };
 
-    pub const ExemplarFilter = enum {
-        trace_based,
-        always_on,
-        always_off,
-
-        fn fromString(s: []const u8) ?ExemplarFilter {
-            if (std.ascii.eqlIgnoreCase(s, "trace_based")) return .trace_based;
-            if (std.ascii.eqlIgnoreCase(s, "always_on")) return .always_on;
-            if (std.ascii.eqlIgnoreCase(s, "always_off")) return .always_off;
-            return null;
-        }
-    };
+    pub const ExemplarFilter = @import("../api/metrics/exemplar.zig").ExemplarFilter;
 
     pub fn fromEnv(env_map: *const EnvMap, allocator: std.mem.Allocator) !MetricsConfig {
         _ = allocator; // No allocations needed for metrics config

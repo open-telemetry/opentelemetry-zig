@@ -12,7 +12,7 @@ const ExponentialHistogramDataPoint = aggregation.ExponentialHistogramDataPoint;
 
 const MeasurementsData = @import("measurement.zig").MeasurementsData;
 
-const exemplar = @import("../../sdk/metrics/exemplar.zig");
+const exemplar = @import("exemplar.zig");
 const pipeline = @import("../../sdk/metrics/pipeline.zig");
 const StorageSink = pipeline.StorageSink;
 const Pipeline = pipeline.Pipeline;

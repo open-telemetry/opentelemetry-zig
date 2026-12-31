@@ -7,8 +7,8 @@ const InstrumentOptions = @import("instrument.zig").InstrumentOptions;
 const ExponentialHistogramDataPoint = @import("../../sdk/metrics/aggregation.zig").ExponentialHistogramDataPoint;
 const AggregationType = @import("../../sdk/metrics/view.zig").AggregationType;
 
-const exemplar_sdk = @import("../../sdk/metrics/exemplar.zig");
-const Exemplar = exemplar_sdk.Exemplar;
+const exemplar_api = @import("exemplar.zig");
+const Exemplar = exemplar_api.Exemplar;
 
 const InstrumentationScope = @import("../../scope.zig").InstrumentationScope;
 
@@ -35,7 +35,7 @@ pub fn DataPoint(comptime T: type) type {
         }
 
         /// Capture an eligible measurement before its caller's context changes.
-        pub fn captureExemplar(self: *Self, allocator: std.mem.Allocator, io: std.Io, filter: exemplar_sdk.ExemplarFilter) !void {
+        pub fn captureExemplar(self: *Self, allocator: std.mem.Allocator, io: std.Io, filter: exemplar_api.ExemplarFilter) !void {
             var candidate = try Exemplar.capture(T, allocator, io, self.value, self.attributes, filter);
             errdefer if (candidate) |*sample| sample.deinit(allocator);
             if (candidate != null) try self.ownAttributes(allocator);
@@ -86,7 +86,7 @@ pub fn DataPoint(comptime T: type) type {
             };
             var candidate = if (self.exemplar_candidate) |sample| try sample.deepCopy(allocator) else null;
             errdefer if (candidate) |*sample| sample.deinit(allocator);
-            const samples = try exemplar_sdk.copyList(allocator, self.exemplars);
+            const samples = try exemplar_api.copyList(allocator, self.exemplars);
             errdefer Exemplar.deinitList(allocator, samples);
             return Self{
                 .value = switch (T) {
@@ -388,11 +388,11 @@ fn exemplarPointCopyFailure(allocator: std.mem.Allocator) !void {
 }
 
 test "exemplar capture replaces owned snapshots without leaks" {
-    inline for (.{ exemplar_sdk.ExemplarFilter.always_on, exemplar_sdk.ExemplarFilter.always_off }) |filter|
+    inline for (.{ exemplar_api.ExemplarFilter.always_on, exemplar_api.ExemplarFilter.always_off }) |filter|
         try std.testing.checkAllAllocationFailures(std.testing.allocator, recaptureExemplarFailure, .{filter});
 }
 
-fn recaptureExemplarFailure(allocator: std.mem.Allocator, filter: exemplar_sdk.ExemplarFilter) !void {
+fn recaptureExemplarFailure(allocator: std.mem.Allocator, filter: exemplar_api.ExemplarFilter) !void {
     var point = try DataPoint(i64).new(allocator, 7, .{ "request", @as([]const u8, "first") });
     defer point.deinit(allocator);
     try point.captureExemplar(allocator, std.testing.io, .always_on);

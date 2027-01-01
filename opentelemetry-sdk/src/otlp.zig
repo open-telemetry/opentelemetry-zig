@@ -351,7 +351,7 @@ pub const ConfigOptions = struct {
         self.allocator.destroy(self);
     }
 
-    fn validate(self: ConfigOptions) !void {
+    pub fn validate(self: ConfigOptions) !void {
         // Validate the endpoint.
         if (self.endpoint.len == 0) {
             return ConfigError.InvalidEndpoint;
@@ -425,13 +425,7 @@ pub const ConfigOptions = struct {
             }
         }
         if (entryFromEnvMap(environ, placeholder ++ "HEADERS")) |headers_val| {
-            const trimmed = std.mem.trim(u8, headers_val, " ");
-            if (trimmed.len > 0) {
-                // Reject a malformed value now rather than on every export.
-                self.allocator.free(try parseHeaders(self.allocator, trimmed));
-                env_strings.headers = try self.allocator.dupe(u8, trimmed);
-                dst.headers = env_strings.headers;
-            }
+            try setHeadersOn(self.allocator, dst, env_strings, headers_val, false);
         }
         if (entryFromEnvMap(environ, placeholder ++ "CERTIFICATE")) |path| {
             env_strings.tls_opts.certificate_file = try self.allocator.dupe(u8, path);
@@ -441,6 +435,39 @@ pub const ConfigOptions = struct {
         }
         if (entryFromEnvMap(environ, placeholder ++ "CLIENT_CERTIFICATE")) |path| {
             env_strings.tls_opts.client_certificate_file = try self.allocator.dupe(u8, path);
+        }
+    }
+
+    /// Parse and store comma-separated headers ("k1=v1,k2=v2").
+    /// An empty or whitespace-only string clears any previously set headers.
+    pub fn setHeaders(self: *ConfigOptions, headers_val: []const u8) !void {
+        try setHeadersOn(self.allocator, self, &self.env_strings, headers_val, true);
+    }
+
+    fn setHeadersOn(
+        allocator: std.mem.Allocator,
+        dst: anytype,
+        env_strings: *EnvStrings,
+        headers_val: []const u8,
+        clear_when_empty: bool,
+    ) !void {
+        const trimmed = std.mem.trim(u8, headers_val, " ");
+        if (trimmed.len > 0) {
+            // Reject a malformed value now rather than on every export.
+            allocator.free(try parseHeaders(allocator, trimmed));
+            if (env_strings.headers) |h| {
+                allocator.free(h);
+                env_strings.headers = null;
+            }
+            const owned = try allocator.dupe(u8, trimmed);
+            env_strings.headers = owned;
+            dst.headers = owned;
+        } else if (clear_when_empty) {
+            if (env_strings.headers) |h| {
+                allocator.free(h);
+                env_strings.headers = null;
+            }
+            dst.headers = null;
         }
     }
 
@@ -477,7 +504,7 @@ pub const ConfigOptions = struct {
     }
 
     // Accepts bare host:port or a full URL; splits any scheme into self.scheme.
-    fn setEndpointFromUrl(self: *ConfigOptions, raw: []const u8) !void {
+    pub fn setEndpointFromUrl(self: *ConfigOptions, raw: []const u8) !void {
         const split = try splitScheme(raw);
         if (split.scheme) |scheme| {
             self.scheme = scheme;
